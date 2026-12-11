@@ -211,6 +211,9 @@ actor Pipeline {
             NotesDoc.stamp(p.url, transcript: url, id: meta.id)
             meta.notesDoc = "done"
             Log.info("notes doc for \(name): \(p.url)")
+        } catch let e as NotesDoc.Mismatch {
+            meta.notesDoc = "mismatch"   // terminal: never retried
+            Log.info("notes doc for \(name): \(e.localizedDescription)")
         } catch {
             meta.notesDoc = "failed"
             Log.info("notes doc failed for \(name) (attempt \(meta.notesDocAttempts!)): \(error.localizedDescription)")

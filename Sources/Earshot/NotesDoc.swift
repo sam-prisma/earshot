@@ -48,8 +48,8 @@ enum NotesDoc {
         }
         // A call window title like "meeting" says nothing; the notes model's title is better there.
         let generic: Set<String> = ["meeting", "new meeting", "call", "untitled", "\(meta.app.lowercased()) call", meta.app.lowercased()]
-        let callTitle = meta.title.map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { generic.contains($0.lowercased()) ? nil : $0 }
-        let title = [callTitle, n.title].compactMap { $0 }.first { !$0.isEmpty } ?? "\(meta.app) call"
+        let callTitle = meta.title.map { Notes.clean($0, max: 120) }.flatMap { generic.contains($0.lowercased()) ? nil : $0 }
+        let title = [callTitle, n.title].compactMap { $0 }.first { !$0.isEmpty } ?? Notes.clean("\(meta.app) call", max: 60)
         let day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"; day.locale = Locale(identifier: "en_US_POSIX")
         let time = DateFormatter(); time.dateFormat = "h:mm a"
         var when = "\(meta.app) call, \(time.string(from: meta.started))"
@@ -59,7 +59,7 @@ enum NotesDoc {
 
         // Owner first, then everyone once: "Dustin" is dropped when "Dustin Solomon" is also there.
         var people: [String] = []
-        let all = [owner] + names.values.sorted() + n.participants
+        let all = ([owner] + names.values.sorted() + n.participants).map { Notes.clean($0, max: 60) }.filter { !$0.isEmpty }
         for p in all {
             let l = p.lowercased()
             if people.contains(where: { $0.lowercased() == l }) { continue }
@@ -104,7 +104,7 @@ enum NotesDoc {
 
     // MARK: Publishing
 
-    struct Published { let url: String; let exact: Bool }
+    struct Published { let url: String }
 
     static func publish(title: String, date: String, markdown md: String) async throws -> Published {
         guard let claude = CLI.find("claude") else { throw NotesError("Claude Code CLI not found") }
@@ -113,7 +113,8 @@ enum NotesDoc {
             "doc": ["blocks": ["asof": ["type": "date", "value": date], "me": ["type": "mention", "user": "me"]],
                     "markdown": md],
         ]]
-        let argsJSON = String(data: try JSONSerialization.data(withJSONObject: ["batch": [], "container": container], options: [.sortedKeys]), encoding: .utf8)!
+        let expected: [String: Any] = ["batch": [Any](), "container": container]
+        let argsJSON = String(data: try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys]), encoding: .utf8)!
         let prompt = """
         Task: make one Claude Doc. Call the tool \(batchTool) exactly once, with exactly the arguments in the JSON \
         below, copied byte for byte (do not edit, shorten or reformat the markdown). One call only: never call it \
@@ -126,19 +127,36 @@ enum NotesDoc {
         // Claude Code connects claude.ai connectors in the background. It waits up to 3 s for stdin data, then
         // reads to the end, so the first word goes in at once and the rest after a pause: the pause is how long
         // connectors get to load. One longer try if the Docs tool still was not there.
+        // A run that made no doc is safe to repeat: the connector was not loaded yet (wait longer), or the
+        // Docs tool rejected a broken copy of the arguments (a long copy can come out cut short).
         var lastError: Error = NotesError("no attempt")
-        for hold in [3.0, 10.0] {
-            do { return try await runOnce(claude, prompt: prompt, markdown: md, hold: hold) }
-            catch let e as ConnectorMissing { lastError = e; Log.info("notes doc: Docs connector not loaded after \(Int(hold))s") }
+        var hold = 3.0
+        for _ in 0..<3 {
+            do { return try await runOnce(claude, prompt: prompt, expected: expected, hold: hold) }
+            catch let e as ConnectorMissing { lastError = e; Log.info("notes doc: Docs connector not loaded after \(Int(hold))s"); hold = 10 }
+            catch let e as NoDocMade where e.retryable { lastError = e; Log.info("notes doc: \(e.localizedDescription.prefix(160)), trying again") }
         }
         throw lastError
+    }
+
+    struct NoDocMade: LocalizedError {
+        let detail: String
+        var retryable: Bool { detail.contains("InputValidationError") || detail.contains("could not be parsed") }
+        var errorDescription: String? { "no doc was made: \(detail.prefix(300))" }
     }
 
     struct ConnectorMissing: LocalizedError {
         var errorDescription: String? { "Claude Docs connector not available in Claude Code (is Claude Code signed into claude.ai?)" }
     }
 
-    private static func runOnce(_ claude: String, prompt: String, markdown md: String, hold: Double) async throws -> Published {
+    /// The model copied the arguments differently: a doc exists but its content is not what Earshot built,
+    /// so its link is never stamped or offered. Not retried (a retry would make another doc).
+    struct Mismatch: LocalizedError {
+        let link: String
+        var errorDescription: String? { "the doc's content differs from the notes Earshot built; not using it. Delete \(link)" }
+    }
+
+    private static func runOnce(_ claude: String, prompt: String, expected: [String: Any], hold: Double) async throws -> Published {
         let deny = denyList()
         var args = ["-p", "--model", "sonnet",
                     "--tools", "",
@@ -158,7 +176,7 @@ enum NotesDoc {
 
         var tools: [String] = []
         var callIDs: [String] = []
-        var sent: [String: String] = [:]   // call id -> markdown it sent
+        var sent: [String: [String: Any]] = [:]   // call id -> the arguments it sent
         var results: [String: String] = [:]
         var otherCalls: [String] = []
         var resultEvent: [String: Any]?
@@ -171,9 +189,7 @@ enum NotesDoc {
                     let name = c["name"] as? String ?? ""
                     if name == batchTool {
                         callIDs.append(c["id"] as? String ?? "")
-                        let input = c["input"] as? [String: Any]
-                        let create = (input?["container"] as? [String: Any])?["create"] as? [String: Any]
-                        sent[c["id"] as? String ?? ""] = (create?["doc"] as? [String: Any])?["markdown"] as? String
+                        sent[c["id"] as? String ?? ""] = c["input"] as? [String: Any] ?? [:]
                     } else {
                         otherCalls.append(name)
                     }
@@ -197,16 +213,16 @@ enum NotesDoc {
         let made = callIDs.compactMap { id in results[id].flatMap(firstLink(in:)).map { (id: id, link: $0) } }
         guard let first = made.first else {
             let detail = callIDs.first.flatMap { results[$0] } ?? String(describing: resultEvent?["result"] ?? "no Docs call")
-            throw NotesError("no doc was made: \(detail.prefix(300))")
+            throw NoDocMade(detail: detail)
         }
         if made.count > 1 { Log.info("notes doc: \(made.count) docs made, keeping \(first.link); delete the extra: \(made.dropFirst().map(\.link).joined(separator: " "))") }
         let link = first.link
-        let exact = sent[first.id]?.trimmingCharacters(in: .whitespacesAndNewlines) == md.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !exact { Log.info("notes doc: the text sent differs from the notes Earshot built; check \(link)") }
+        // The whole call must be exactly what Earshot built: same title, chips and text, nothing added.
+        guard let input = sent[first.id], (input as NSDictionary).isEqual(to: expected) else { throw Mismatch(link: link) }
         if let cost = resultEvent?["total_cost_usd"] as? Double {
             Log.info(String(format: "notes doc made in %.0fs, cost-equivalent $%.3f", ((resultEvent?["duration_ms"] as? Double) ?? 0) / 1000, cost))
         }
-        return Published(url: link, exact: exact)
+        return Published(url: link)
     }
 
     /// The doc link in a Docs tool result (`frame.url` / the trailer link).
