@@ -1,0 +1,172 @@
+import Foundation
+
+// MARK: - Log
+
+enum Log {
+    static let dir: URL = {
+        let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Earshot")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+    static let url = dir.appendingPathComponent("earshot.log")
+    private static let q = DispatchQueue(label: "earshot.log")
+    private static let fmt: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.timeZone = .current
+        return f
+    }()
+
+    static func info(_ s: String) {
+        let line = "\(fmt.string(from: Date())) \(s)\n"
+        q.async {
+            rotateIfNeeded()
+            // Throwing APIs only: a full disk must never crash the app through logging.
+            if FileManager.default.fileExists(atPath: url.path), let h = try? FileHandle(forWritingTo: url) {
+                _ = try? h.seekToEnd()
+                try? h.write(contentsOf: Data(line.utf8))
+                try? h.close()
+            } else {
+                try? Data(line.utf8).write(to: url)
+            }
+        }
+    }
+
+    /// Waits for queued lines to reach the file. Call before the process exits.
+    static func flush() { q.sync {} }
+
+    private static func rotateIfNeeded() {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
+              size > 5_000_000 else { return }
+        let old = dir.appendingPathComponent("earshot.1.log")
+        try? FileManager.default.removeItem(at: old)
+        try? FileManager.default.moveItem(at: url, to: old)
+    }
+}
+
+// MARK: - Paths
+
+enum Paths {
+    /// `--root <folder>` (test helpers only) points everything at a scratch copy instead of the real data.
+    static let root: URL = {
+        if let i = CommandLine.arguments.firstIndex(of: "--root"), let p = CommandLine.arguments.dropFirst(i + 1).first {
+            return URL(fileURLWithPath: p)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Earshot")
+    }()
+    static var transcripts: URL { root.appendingPathComponent("Transcripts") }
+    static var audio: URL { root.appendingPathComponent("Audio") }
+    static var index: URL { root.appendingPathComponent("index.jsonl") }
+
+    static func ensure() {
+        for u in [transcripts, audio] {
+            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        }
+    }
+}
+
+// MARK: - Settings
+
+enum Settings {
+    static let d = UserDefaults.standard
+
+    static func registerDefaults() {
+        d.register(defaults: [
+            "autoRecord": true,
+            "launchAtLogin": true,
+            "keepAudioDays": 30,
+            "minSeconds": 60.0,
+            "minWords": 15,
+            "locale": "en-US",
+            "startHoldSeconds": 6.0,
+            "endGraceSeconds": 45.0,
+            "notesEnabled": true,
+            "notesModel": "sonnet",
+            "confirmQuit": true,
+            "maintenanceSeconds": 3600.0,
+            "retryBackoffSeconds": 10800.0,
+            "splitMic": true,
+            "recentCount": 3,
+        ])
+    }
+
+    static var autoRecord: Bool {
+        get { d.bool(forKey: "autoRecord") }
+        set { d.set(newValue, forKey: "autoRecord") }
+    }
+    static var launchAtLogin: Bool {
+        get { d.bool(forKey: "launchAtLogin") }
+        set { d.set(newValue, forKey: "launchAtLogin") }
+    }
+    static var pausedUntil: Date? {
+        get { d.object(forKey: "pausedUntil") as? Date }
+        set { d.set(newValue, forKey: "pausedUntil") }
+    }
+    static var onboarded: Bool {
+        get { d.bool(forKey: "onboarded") }
+        set { d.set(newValue, forKey: "onboarded") }
+    }
+    static var notesEnabled: Bool {
+        get { d.bool(forKey: "notesEnabled") }
+        set { d.set(newValue, forKey: "notesEnabled") }
+    }
+    static var notesModel: String { d.string(forKey: "notesModel") ?? "sonnet" }
+    static var splitMic: Bool {
+        get { d.bool(forKey: "splitMic") }
+        set { d.set(newValue, forKey: "splitMic") }
+    }
+    static var maintenanceSeconds: Double { max(30, d.double(forKey: "maintenanceSeconds")) }
+    static var retryBackoffSeconds: Double { d.double(forKey: "retryBackoffSeconds") }
+    static var confirmQuit: Bool { d.bool(forKey: "confirmQuit") }   // tests turn it off with defaults write
+    static var keepAudioDays: Int { d.integer(forKey: "keepAudioDays") }
+    static var minSeconds: Double { d.double(forKey: "minSeconds") }
+    static var minWords: Int { d.integer(forKey: "minWords") }
+    static var locale: String { d.string(forKey: "locale") ?? "en-US" }
+    static var startHoldSeconds: Double { d.double(forKey: "startHoldSeconds") }
+    static var endGraceSeconds: Double { d.double(forKey: "endGraceSeconds") }
+}
+
+// MARK: - Formatting helpers
+
+enum Fmt {
+    static let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.timeZone = .current
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func sessionID(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd'T'HH-mm-ss"
+        return f.string(from: d)
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded(.down)))
+        return String(format: "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+    }
+
+    static func short(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds))
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+                         : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    static func slug(_ s: String, max: Int = 48) -> String {
+        let lowered = s.lowercased()
+        var out = ""
+        var lastDash = false
+        for ch in lowered.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(ch) && ch.isASCII {
+                out.unicodeScalars.append(ch)
+                lastDash = false
+            } else if !lastDash && !out.isEmpty {
+                out.append("-")
+                lastDash = true
+            }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return String(out.prefix(max))
+    }
+}

@@ -1,0 +1,8 @@
+.build/
+build/
+spikes/procdump
+*.caf
+*.m4a
+.DS_Store
+design/AppIcon.iconset/
+design/cover/cover.png

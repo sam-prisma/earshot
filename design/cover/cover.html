@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Earshot cover</title>
+<style>
+  :root {
+    --ink: #16171C;
+    --ink-top: #25262E;
+    --panel: #1E1F25;
+    --line: #2E2F37;
+    --cream: #F2ECE1;
+    --cream-dim: #A9A398;
+    --gold: #E0AA4C;
+    --sage: #8FB59A;
+    --clay: #D98C6E;
+    --slate: #8EA6D6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1280px; height: 640px; }
+  body {
+    background: radial-gradient(120% 90% at 20% 0%, var(--ink-top) 0%, var(--ink) 60%);
+    color: var(--cream);
+    font-family: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-weight: 500;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    position: relative;
+  }
+  .intro { position: absolute; left: 80px; top: 92px; width: 470px; }
+  .intro img { width: 92px; height: 92px; display: block; margin-left: -6px; }
+  h1 { font-size: 64px; font-weight: 650; letter-spacing: -0.02em; margin-top: 30px; line-height: 1; }
+  .lede { font-size: 25px; line-height: 1.38; color: var(--cream-dim); margin-top: 22px; }
+  .lede b { color: var(--cream); font-weight: 500; }
+  .facts { position: absolute; left: 80px; bottom: 74px; width: 470px; font-size: 16px; line-height: 1.75; color: var(--cream-dim); }
+  .facts span { color: var(--cream); }
+
+  .note {
+    position: absolute; left: 610px; top: 64px; width: 600px; height: 512px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 22px;
+    padding: 30px 34px; overflow: hidden;
+    box-shadow: 0 40px 80px rgba(0,0,0,0.35);
+  }
+  .wave { display: block; width: 100%; height: 64px; }
+  .who { display: flex; font-size: 13px; color: var(--cream-dim); margin-top: 8px; height: 16px; position: relative; }
+  .who span { position: absolute; white-space: nowrap; }
+  .note h2 { font-size: 27px; font-weight: 650; letter-spacing: -0.01em; margin-top: 26px; }
+  .meta { font-size: 14px; color: var(--cream-dim); margin-top: 6px; }
+  .gist { font-size: 16.5px; line-height: 1.5; margin-top: 16px; color: #DCD6CB; }
+  .note h3 { font-size: 15.5px; font-weight: 650; margin-top: 20px; }
+  .note ul { list-style: none; margin-top: 8px; }
+  .note li { font-size: 15.5px; line-height: 1.5; padding-left: 16px; position: relative; color: #DCD6CB; margin-top: 3px; }
+  .note li::before { content: ""; position: absolute; left: 2px; top: 10px; width: 5px; height: 5px; border-radius: 50%; background: var(--cream-dim); }
+  .you { color: var(--gold); } .maya { color: var(--sage); } .theo { color: var(--clay); } .priya { color: var(--slate); }
+  .fade { position: absolute; left: 0; right: 0; bottom: 0; height: 70px; background: linear-gradient(to bottom, rgba(30,31,37,0), var(--panel)); }
+</style>
+</head>
+<body>
+  <section class="intro">
+    <img src="../app-icon-1024.png" alt="">
+    <h1>Earshot</h1>
+    <p class="lede"><b>Every call, written down.</b> Records Zoom, Teams, Meet and Slack on its own, then hands you clear, scannable notes.</p>
+  </section>
+
+  <p class="facts">
+    <span>No bot joins the call.</span> Recorded and transcribed on your Mac.<br>
+    <span>Speakers told apart by voice</span> and named from the call.<br>
+    <span>Notes by your model:</span> Claude, GPT, or one running locally.
+  </p>
+
+  <article class="note">
+    <svg class="wave" id="wave" viewBox="0 0 532 64" preserveAspectRatio="none" aria-hidden="true"></svg>
+    <div class="who" id="who"></div>
+    <h2>Spring launch review</h2>
+    <p class="meta">Zoom · Tue Mar 3 · 32 min · You, Maya, Theo, Priya</p>
+    <p class="gist">Launch moves to April 14 so the new packaging lands first. <span class="maya">Maya</span> owns the retailer brief, and the hero video keeps its current cut.</p>
+    <h3>Next Steps</h3>
+    <ul>
+      <li>(<span class="you">You</span>) Send the revised shelf mockups by Thursday</li>
+      <li>(<span class="maya">Maya</span>) Share the retailer brief with <span class="theo">Theo</span></li>
+      <li>(<span class="priya">Priya</span>) Confirm print dates with the vendor</li>
+    </ul>
+    <h3>Decisions Made</h3>
+    <ul>
+      <li>Hero video ships without voiceover</li>
+      <li>Retail pilot starts in two stores, not five</li>
+    </ul>
+    
+  </article>
+
+<script>
+  // A waveform split by speaker: each run of bars takes its speaker's color.
+  const runs = [["you", 46], ["maya", 82], ["theo", 54], ["you", 30], ["priya", 72], ["maya", 46], ["theo", 40]];
+  const color = { you: "#E0AA4C", maya: "#8FB59A", theo: "#D98C6E", priya: "#8EA6D6" };
+  const label = { you: "You", maya: "Maya", theo: "Theo", priya: "Priya" };
+  const total = runs.reduce((a, r) => a + r[1], 0);
+  const W = 532, H = 64, bars = 120, step = W / bars, bw = step * 0.5;
+  const svg = document.getElementById("wave"), who = document.getElementById("who");
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  let x = 0, acc = 0, shown = new Set();
+  for (const [s, len] of runs) {
+    const n = Math.round(len / total * bars);
+    const x0 = x;
+    for (let i = 0; i < n; i++) {
+      const t = i / Math.max(1, n - 1);
+      const env = Math.sin(Math.PI * Math.min(1, t * 1.15 + 0.05)) ** 0.6;
+      const h = Math.max(3, H * (0.18 + 0.78 * env * (0.45 + 0.55 * rnd())));
+      const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      r.setAttribute("x", (x + (step - bw) / 2).toFixed(2));
+      r.setAttribute("y", ((H - h) / 2).toFixed(2));
+      r.setAttribute("width", bw.toFixed(2));
+      r.setAttribute("height", h.toFixed(2));
+      r.setAttribute("rx", (bw / 2).toFixed(2));
+      r.setAttribute("fill", color[s]);
+      svg.appendChild(r);
+      x += step;
+    }
+    if (!shown.has(s)) {
+      shown.add(s);
+      const el = document.createElement("span");
+      el.textContent = label[s];
+      el.className = s;
+      el.style.left = (x0 / W * 100) + "%";
+      who.appendChild(el);
+    }
+  }
+</script>
+</body>
+</html>
+<!-- Render: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --hide-scrollbars --window-size=1280,640 --force-device-scale-factor=2 --screenshot=docs/cover.png design/cover/cover.html (absolute paths) -->
