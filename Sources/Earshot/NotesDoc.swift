@@ -30,19 +30,12 @@ enum NotesDoc {
     /// Every field was already cleaned by `Notes.sanitized` (one plain line, no HTML, links or `<`), so
     /// nothing from the transcript can add chips, links or structure.
     static func markdown(_ n: MeetingNotes, meta: SessionMeta, owner: String, names: [String: String]) -> (title: String, date: String, markdown: String) {
-        // The notes speak to the owner as "you"; a team doc names them instead ("You said" -> "Sam said").
         let first = owner.split(separator: " ").first.map(String.init) ?? owner
         func named(_ s: String) -> String {
             var t = s
             for (label, name) in names {
                 t = t.replacingOccurrences(of: "(?<![\\w])" + NSRegularExpression.escapedPattern(for: label) + "(?![\\w])",
                                            with: NSRegularExpression.escapedTemplate(for: name), options: .regularExpression)
-            }
-            let me = NSRegularExpression.escapedTemplate(for: first)
-            for (pattern, with) in [(#"(?i)\bthank you\b"#, "thanks"),
-                                    (#"\b[Yy]ours\b"#, "\(me)'s"), (#"\b[Yy]our\b"#, "\(me)'s"),
-                                    (#"\b[Yy]ou\b"#, me)] {
-                t = t.replacingOccurrences(of: pattern, with: with, options: .regularExpression)
             }
             return t
         }
@@ -72,6 +65,7 @@ enum NotesDoc {
 
         var s = "# \(title)\n\n<?claude block asof?> · <?claude block me?>\n\n\(when)\n\n"
         s += "**On the call:** \(people.joined(separator: ", "))\n\n"
+        s += "*Notes written for \(Notes.clean(first, max: 40)), so \"you\" below means \(Notes.clean(first, max: 40)).*\n\n"
         if !n.summary.isEmpty { s += "\(named(n.summary))\n\n" }
 
         if !n.next_steps.isEmpty {
