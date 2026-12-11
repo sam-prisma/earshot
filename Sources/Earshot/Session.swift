@@ -17,6 +17,8 @@ struct SessionMeta: Codable {
     var notesAttempts: Int?
     var roster: [String: Int]?           // names seen in the call window -> how many samples showed them
     var speakerNames: [String: String]?  // "Speaker 2" -> "Maya", from the notes model
+    var notesDoc: String?      // shareable Claude Doc: nil/pending, done, failed (link lives in the transcript)
+    var notesDocAttempts: Int?
 
     static func load(_ folder: URL) -> SessionMeta? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("session.json")) else { return nil }

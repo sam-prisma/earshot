@@ -557,6 +557,12 @@ final class AppController: NSObject, NSMenuDelegate {
                 menu.addItem(it)
             }
         }
+        if let doc = TranscriptBuilder.latestNotesDoc(within: max(1, min(10, Settings.d.integer(forKey: "recentCount")))) {
+            let it = item("Copy Notes Link: \(Self.recentLabel(doc.title, doc.started))", #selector(copyNotesLink(_:)))
+            it.representedObject = doc.link
+            it.toolTip = "Copies the link to this call's notes doc. It is private until you share it in claude.ai."
+            menu.addItem(it)
+        }
         menu.addItem(item("All Transcripts", #selector(openFolder)))
         menu.addItem(item("Action Items", #selector(openActionItems)))
         menu.addItem(.separator())
@@ -668,6 +674,10 @@ final class AppController: NSObject, NSMenuDelegate {
 
     @objc private func openTranscript(_ sender: NSMenuItem) {
         if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func copyNotesLink(_ sender: NSMenuItem) {
+        if let link = sender.representedObject as? String { NotesDoc.copy(link) }
     }
 
     @objc private func openFolder() {

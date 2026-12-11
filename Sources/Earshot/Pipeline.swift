@@ -38,13 +38,16 @@ actor Pipeline {
                 || (m.status == "failed" && (m.attempts ?? 0) < maxAttempts)
                 || (m.status == "done" && Settings.notesEnabled && m.notes != "done" && m.notes != "off"
                     && (m.notesAttempts ?? 0) < maxAttempts)
+                || (m.status == "done" && m.notes == "done" && m.notesDoc == "failed"
+                    && (m.notesDocAttempts ?? 0) < NotesDoc.maxAttempts && NotesDoc.wanted(app: m.app))
         }
     }
 
     private func process(folder: URL) async {
         guard var meta = SessionMeta.load(folder) else { Log.info("no session.json in \(folder.lastPathComponent)"); return }
-        if meta.status == "done" {   // transcript exists; only the notes are missing or being redone
-            await writeNotes(folder: folder, meta: &meta)
+        if meta.status == "done" {   // transcript exists; only the notes (or their doc) are missing or being redone
+            if meta.notes == "done" { await writeDoc(folder: folder, meta: &meta) }
+            else { await writeNotes(folder: folder, meta: &meta) }
             await MainActor.run { NotificationCenter.default.post(name: .earshotTranscriptsChanged, object: nil) }
             return
         }
@@ -152,8 +155,10 @@ actor Pipeline {
         await writeNotes(folder: folder, meta: &meta)
         if let name = meta.transcript {
             let title = meta.title ?? "\(meta.app) call", hasNotes = meta.notes == "done"
+            let file = Paths.transcripts.appendingPathComponent(name)
+            let link = (try? String(contentsOf: file, encoding: .utf8)).flatMap(NotesDoc.link(in:))
             await MainActor.run {
-                Notify.shared.transcriptReady(title: title, file: Paths.transcripts.appendingPathComponent(name), hasNotes: hasNotes)
+                Notify.shared.transcriptReady(title: title, file: file, hasNotes: hasNotes, link: link)
             }
         }
         await MainActor.run { NotificationCenter.default.post(name: .earshotTranscriptsChanged, object: nil) }
@@ -176,9 +181,39 @@ actor Pipeline {
             if meta.title == nil, !notes.title.isEmpty { meta.title = notes.title }
             meta.notes = "done"
             Log.info("notes added to \(name)")
+            NotesDoc.saveNotes(notes, folder: folder)
+            meta.save(folder)
+            await writeDoc(folder: folder, meta: &meta, notes: notes)
         } catch {
             meta.notes = "failed"
             Log.info("notes failed for \(name) (attempt \(meta.notesAttempts!)): \(error.localizedDescription)")
+        }
+        meta.save(folder)
+    }
+
+    /// The shareable Claude Doc of the notes. Its own status and attempts: a failure here never touches the
+    /// notes. One doc per call: once a link exists it is kept (Redo Notes only puts the link line back).
+    private func writeDoc(folder: URL, meta: inout SessionMeta, notes: MeetingNotes? = nil) async {
+        guard meta.notes == "done", let name = meta.transcript else { return }
+        let url = Paths.transcripts.appendingPathComponent(name)
+        guard let md = try? String(contentsOf: url, encoding: .utf8) else { return }
+        if let link = NotesDoc.link(in: md) {
+            if NotesDoc.withLinkLine(md, link) != md { NotesDoc.stamp(link, transcript: url, id: meta.id) }
+            if meta.notesDoc != "done" { meta.notesDoc = "done"; meta.save(folder) }
+            return
+        }
+        guard NotesDoc.wanted(app: meta.app), NotesDoc.problem == nil,
+              let n = notes ?? NotesDoc.loadNotes(folder: folder) else { return }
+        meta.notesDocAttempts = (meta.notesDocAttempts ?? 0) + 1
+        do {
+            let doc = NotesDoc.markdown(n, meta: meta, owner: Profile.load().name, names: meta.speakerNames ?? [:])
+            let p = try await NotesDoc.publish(title: doc.title, date: doc.date, markdown: doc.markdown)
+            NotesDoc.stamp(p.url, transcript: url, id: meta.id)
+            meta.notesDoc = "done"
+            Log.info("notes doc for \(name): \(p.url)")
+        } catch {
+            meta.notesDoc = "failed"
+            Log.info("notes doc failed for \(name) (attempt \(meta.notesDocAttempts!)): \(error.localizedDescription)")
         }
         meta.save(folder)
     }
@@ -429,12 +464,15 @@ enum TranscriptBuilder {
     }
 
     /// Rewrites one call's title in index.jsonl (used when Claude names an untitled call).
-    static func updateIndexTitle(id: String, title: String) {
+    static func updateIndexTitle(id: String, title: String) { updateIndex(id: id, key: "title", value: title) }
+
+    /// Sets one field on one call's line in index.jsonl.
+    static func updateIndex(id: String, key: String, value: String) {
         guard let text = try? String(contentsOf: Paths.index, encoding: .utf8) else { return }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map { line -> String in
             guard var obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   obj["id"] as? String == id else { return String(line) }
-            obj["title"] = title
+            obj[key] = value
             guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
                   let s = String(data: d, encoding: .utf8) else { return String(line) }
             return s
@@ -460,6 +498,17 @@ enum TranscriptBuilder {
     }
 
     /// Most recent transcripts for the menu, newest first.
+    /// The newest of the last `n` calls that has a notes doc link.
+    static func latestNotesDoc(within n: Int) -> (title: String, started: String, link: String)? {
+        guard let text = try? String(contentsOf: Paths.index, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n").suffix(n).reversed() {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let link = obj["notes_doc"] as? String, !link.isEmpty else { continue }
+            return (obj["title"] as? String ?? "Call", obj["started"] as? String ?? "", link)
+        }
+        return nil
+    }
+
     static func recent(_ n: Int) -> [(title: String, file: URL, started: String)] {
         guard let text = try? String(contentsOf: Paths.index, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").suffix(n).reversed().compactMap { line in

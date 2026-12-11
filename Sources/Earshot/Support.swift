@@ -88,6 +88,8 @@ enum Settings {
             "speechEngine": "parakeet",
             "echoCancel": true,
             "recentCount": 3,
+            "notesDoc": false,
+            "notesDocFaceTime": false,
         ])
     }
 

@@ -236,6 +236,7 @@ struct GeneralPane: View {
 struct NotesPane: View {
     @ObservedObject var model: SettingsModel
     @AppStorage("notesEnabled") private var notesEnabled = true
+    @AppStorage("notesDoc") private var notesDoc = false
     @AppStorage("notesProvider") private var provider = NotesProvider.claude.rawValue
     @AppStorage("notesModel") private var claudeModel = "sonnet"
     @AppStorage("codexModel") private var codexModel = ""
@@ -258,6 +259,14 @@ struct NotesPane: View {
                 Toggle("Write notes after each call", isOn: $notesEnabled)
                 Note("Transcripts are always made on this Mac. The model below only reads the transcript to write the summary, next steps and speaker names.")
             }
+
+            Section {
+                Toggle("Make a shareable Claude Doc of the notes", isOn: $notesDoc).disabled(!notesEnabled)
+                Note("After the notes are written, Claude Code puts the notes (never the transcript or audio) in a Claude Doc on the claude.ai account it is signed into. The doc is private until you share it. Copy its link from the menu or the notification. Needs Claude Code and the Claude Docs connector. FaceTime calls are skipped.")
+                if notesDoc, let problem = NotesDoc.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+            } header: { Text("Sharing") }
 
             Section {
                 Picker("Notes by", selection: $provider) {

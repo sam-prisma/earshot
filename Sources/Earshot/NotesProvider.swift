@@ -240,7 +240,9 @@ enum CLI {
         return path.isEmpty ? nil : path
     }
 
-    static func run(_ exe: String, _ args: [String], stdin input: String, timeout: Double = 600) async throws -> Data {
+    /// `holdStdin`: send the first word of the input at once and the rest after this many seconds. Claude Code
+    /// waits only 3 s for stdin to start, then reads to the end, so this is how long it has to load connectors.
+    static func run(_ exe: String, _ args: [String], stdin input: String, timeout: Double = 600, holdStdin: Double = 0) async throws -> Data {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.currentDirectoryURL = workDir   // empty folder: no project settings, instructions or hooks apply
@@ -256,7 +258,15 @@ enum CLI {
         try p.run()
         // Feed stdin and drain stdout/stderr concurrently so neither side can block on a full pipe.
         DispatchQueue.global().async {
-            try? inPipe.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            let data = Data(input.utf8)
+            if holdStdin > 0, let space = input.firstIndex(of: " ") {
+                let lead = Data(input[..<space].utf8)
+                try? inPipe.fileHandleForWriting.write(contentsOf: lead)
+                Thread.sleep(forTimeInterval: holdStdin)
+                try? inPipe.fileHandleForWriting.write(contentsOf: data.dropFirst(lead.count))
+            } else {
+                try? inPipe.fileHandleForWriting.write(contentsOf: data)
+            }
             try? inPipe.fileHandleForWriting.close()
         }
         async let outData = Task.detached { outPipe.fileHandleForReading.readDataToEndOfFile() }.value
