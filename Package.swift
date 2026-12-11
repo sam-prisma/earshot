@@ -10,9 +10,17 @@ let package = Package(
         .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.18.6", traits: ["Diarizer"]),
     ],
     targets: [
+        // Echo cancelling for the mic track: WebRTC's C echo canceller from webrtc-audio-processing 0.3.1
+        // (BSD-3, see Sources/CEarshotAEC/webrtc/COPYING and PATENTS) plus a small wrapper.
+        .target(
+            name: "CEarshotAEC",
+            path: "Sources/CEarshotAEC",
+            exclude: ["webrtc/COPYING", "webrtc/PATENTS"],
+            cSettings: [.headerSearchPath("."), .define("WEBRTC_POSIX"), .define("WEBRTC_MAC"), .unsafeFlags(["-w"])]
+        ),
         .executableTarget(
             name: "Earshot",
-            dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
+            dependencies: [.product(name: "FluidAudio", package: "FluidAudio"), "CEarshotAEC"],
             path: "Sources/Earshot",
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
@@ -22,6 +30,7 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("Accelerate"),
             ]
         )
     ]

@@ -179,6 +179,8 @@ struct GeneralPane: View {
     @AppStorage("autoRecord") private var autoRecord = true
     @AppStorage("recentCount") private var recentCount = 3
     @AppStorage("keepAudioDays") private var keepAudioDays = 30
+    @AppStorage("speechEngine") private var speechEngine = "parakeet"
+    @AppStorage("echoCancel") private var echoCancel = true
 
     var body: some View {
         Form {
@@ -187,6 +189,16 @@ struct GeneralPane: View {
                     .onChange(of: autoRecord) { _, _ in model.app?.refreshIcon() }
                 Note("Starts when Zoom, Teams, Meet, Slack, FaceTime or another call app is using your mic, and stops when the call ends. Nothing joins the call.")
             } header: { Text("Recording") }
+
+            Section {
+                Picker("Speech engine", selection: $speechEngine) {
+                    Text("Parakeet (recommended)").tag("parakeet")
+                    Text("Apple").tag("apple")
+                }
+                Note("Both run on this Mac and are free. Parakeet heard work terms more accurately in tests and is faster; it downloads once (about 450 MB). English only, so other languages use Apple.")
+                Toggle("Remove call audio from my mic", isOn: $echoCancel)
+                Note("When you use speakers instead of headphones, your mic also hears the call. Earshot removes that echo after the call, so other people's words aren't written under your name. Your original recording is kept, and if the cleanup takes too much of your own voice, Earshot uses the original.")
+            } header: { Text("Transcription") }
 
             Section {
                 Picker("Recent calls in the menu", selection: $recentCount) {
@@ -492,7 +504,7 @@ struct VocabularyPane: View {
     var body: some View {
         Form {
             Section {
-                Note("Names and words the transcriber should expect, one per line. To fix a word that keeps coming out wrong, write it as  heard -> meant  (for example: maia -> Maya). Lines starting with # are ignored.")
+                Note("Names and words your calls use, one per line. After each call the notes model uses them to fix misheard words in the transcript and spell the notes. To fix a word that keeps coming out wrong, write it as  heard -> meant  (for example: maia -> Maya). Lines starting with # are ignored.")
                 TextEditor(text: $model.vocabulary)
                     .font(.body)
                     .frame(minHeight: 300)

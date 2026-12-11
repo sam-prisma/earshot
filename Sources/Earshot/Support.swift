@@ -85,6 +85,8 @@ enum Settings {
             "maintenanceSeconds": 3600.0,
             "retryBackoffSeconds": 10800.0,
             "splitMic": true,
+            "speechEngine": "parakeet",
+            "echoCancel": true,
             "recentCount": 3,
         ])
     }

@@ -1,4 +1,5 @@
 import AppKit
+import FluidAudio
 import ServiceManagement
 
 @main
@@ -7,7 +8,7 @@ enum EarshotMain {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        let background = ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice"].contains { CommandLine.arguments.contains($0) }
+        let background = ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice", "--transcribe"].contains { CommandLine.arguments.contains($0) }
         app.setActivationPolicy(background ? .accessory : .regular)   // Dock icon for the real app, none for test helpers
         app.mainMenu = mainMenu()
         app.run()
@@ -159,6 +160,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 Log.info("process: \(path)")
                 await Pipeline.shared.enqueue(URL(fileURLWithPath: path)).value
+                NSApp.terminate(nil)
+            }
+            return
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--transcribe"), CommandLine.arguments.count > i + 2 {
+            // Test helper: --transcribe <audio> <out.txt> [<call track for echo cancelling>], then quit.
+            let a = CommandLine.arguments
+            Task {
+                do {
+                    var samples = try AudioConverter().resampleAudioFile(URL(fileURLWithPath: a[i + 1]))
+                    if a.count > i + 3, let ref = try? AudioConverter().resampleAudioFile(URL(fileURLWithPath: a[i + 3])),
+                       let r = EchoCanceller.clean(mic: samples, call: ref) {
+                        Log.info("transcribe: \(r.summary)")
+                        samples = r.samples
+                    }
+                    let t0 = Date()
+                    let (segs, _) = try await Transcriber.transcribeWithWords(samples: samples, speaker: "x")
+                    let text = segs.map { String(format: "[%7.2f] %@", $0.start, $0.text) }.joined(separator: "\n")
+                    try text.write(toFile: a[i + 2], atomically: true, encoding: .utf8)
+                    Log.info(String(format: "transcribe: %d segments in %.1fs", segs.count, Date().timeIntervalSince(t0)))
+                } catch { Log.info("transcribe failed: \(error)") }
                 NSApp.terminate(nil)
             }
             return

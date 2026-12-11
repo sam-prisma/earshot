@@ -1,7 +1,7 @@
 import Foundation
 
 /// ~/Documents/Earshot/Vocabulary.txt, editable by the user.
-/// - A plain line is a term or name the speech engine should expect ("roadmap", "Maya").
+/// - A plain line is a term or name your calls use ("roadmap", "Maya"): the notes model uses them to fix misheard words.
 /// - "heard -> meant" fixes a word the engine keeps getting wrong, in every new transcript.
 /// - Lines starting with # are comments.
 enum Vocabulary {
@@ -48,7 +48,7 @@ enum Vocabulary {
 
     static let defaultText = """
     # Earshot vocabulary
-    # One term or name per line: the speech engine expects these, and the notes model uses them for spelling.
+    # One term or name per line: the notes model uses these to fix misheard words in the transcript and spell the notes.
     # "heard -> meant" fixes a word the engine keeps getting wrong, in every new transcript.
     # Changes apply to the next call. Lines starting with # are ignored.
 

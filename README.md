@@ -32,7 +32,7 @@ Then:
    - **OpenAI-Compatible API:** a base URL, model and key. OpenAI (`https://api.openai.com/v1`), OpenRouter (`https://openrouter.ai/api/v1`), Groq, LM Studio, or Ollama on this Mac (`http://localhost:11434/v1`, no key). The key is stored in your login keychain.
 3. **Settings > You:** your name and a line or two about your work, so the notes know who they're for.
 4. **Settings > Speakers > Learn My Voice:** read one paragraph so Earshot can pick you out when others share your mic.
-5. **Optional, Settings > Vocabulary:** names and terms your calls use, plus fixes for words the speech engine keeps mishearing.
+5. **Optional, Settings > Vocabulary:** names and terms your calls use (the notes model uses them to fix misheard words in the transcript and spell the notes), plus "heard -> meant" fixes for words the speech engine keeps mishearing.
 
 Open Settings from the menu bar icon (Settings…, or Cmd+,), or by opening Earshot again from Finder or the Dock.
 
@@ -42,7 +42,9 @@ To update later: `git pull && scripts/build.sh --install`.
 
 - **Detection.** Every 2 seconds Earshot checks which apps are using the microphone. A known call app or browser holding it for 6 seconds starts a recording; 45 seconds without one ends it. Dictation apps are ignored. Start and stop by hand from the menu any time.
 - **Two tracks.** Your mic and the call audio are recorded separately (16 kHz mono, about 11 MB an hour once compressed), so you are always labelled correctly.
-- **Transcription.** Apple's on-device speech engine (SpeechAnalyzer), after the call. A 25-minute call takes under a minute.
+- **Transcription.** On your Mac, after the call, with NVIDIA's Parakeet model (downloads once, about 450 MB; English). It heard work terms better than Apple's engine in tests on real calls and takes about 10 seconds per track for a 30-minute call. Apple's engine (SpeechAnalyzer) is the fallback, and the choice for other languages (Settings > General).
+- **Speakers instead of headphones.** Your mic also hears the call. Earshot removes that echo from your mic after the call, using the call audio as the reference, so other people's words don't end up under your name. The original recording is kept, and Earshot uses it if the cleanup removed too much of your own voice.
+- **Misheard words.** The notes model fixes clear mishearings of known names and terms in the transcript (for example "AI rentals" to "AI renderings"). Each fix is listed in the file's front matter under `corrections`.
 - **Speakers.** The call track is split by voice with [FluidAudio](https://github.com/FluidInference/FluidAudio) (pyannote segmentation and WeSpeaker embeddings on Core ML). The models, about 30 MB, download once on first use. Each word is matched to the voice speaking at that moment. Your mic is split too: it is first silenced wherever someone on the call is talking (their voice from your speakers), then, if your saved voice is recognised, what is left is split into you and anyone in the room. Without a clear match the whole mic stays yours.
 - **Names.** During the call Earshot reads the names shown in the call window every 45 seconds (Accessibility). After the call the notes model maps a Speaker label to a name only on clear evidence, such as an introduction or someone answering to their name. Names are applied to the transcript from a stored map, so Redo Notes can take a wrong one back.
 - **Notes.** JSON with a fixed schema, rendered to Markdown between `<!-- notes:start -->` and `<!-- notes:end -->`. Failed notes retry with backoff.
@@ -61,7 +63,7 @@ Everyday settings are in the Settings window. A few more, with `defaults write c
 
 ## Privacy
 
-Audio, transcripts and notes stay in `~/Documents/Earshot` on your Mac. Learn My Voice keeps a voice signature there (256 numbers, not audio) in `.voiceprint.json`; Forget in Settings deletes it. The transcript text, your profile and vocabulary, and the names read from the call window go to the notes model you pick (none of it with a local model). Earshot sends nothing anywhere else. Recording laws differ by place: tell people when you record.
+Audio, transcripts and notes stay in `~/Documents/Earshot` on your Mac (a session folder may also hold `me-clean.m4a`, your mic with the call removed). Learn My Voice keeps a voice signature there (256 numbers, not audio) in `.voiceprint.json`; Forget in Settings deletes it. The transcript text, your profile and vocabulary, and the names read from the call window go to the notes model you pick (none of it with a local model). Earshot sends nothing anywhere else. Recording laws differ by place: tell people when you record.
 
 ## Build from source
 
@@ -74,3 +76,7 @@ Speaker separation uses [FluidAudio](https://github.com/FluidInference/FluidAudi
 ## License
 
 [MIT](LICENSE). Copyright (c) 2026 Samuel Gray.
+
+## Credits
+
+Echo cancelling uses WebRTC's echo canceller from webrtc-audio-processing 0.3.1 (BSD-3, `Sources/CEarshotAEC/webrtc/COPYING` and `PATENTS`). Speech and speaker models run through FluidAudio (Apache-2.0); Parakeet TDT v2 is NVIDIA's (CC-BY-4.0).

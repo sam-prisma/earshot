@@ -38,6 +38,10 @@ enum Permissions {
         do {
             try await Transcriber.ensureAssets()
             report.append("speech model: installed")
+            if Transcriber.engine == "parakeet" {
+                _ = try await Parakeet.shared.prepare()
+                report.append("Parakeet speech model: ready")
+            }
         } catch {
             report.append("speech model: FAILED \(error.localizedDescription)")
         }

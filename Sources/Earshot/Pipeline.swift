@@ -1,4 +1,5 @@
 import AVFAudio
+import FluidAudio
 import Foundation
 
 /// After a call: transcribe both tracks, merge them into one Markdown transcript, compress the audio.
@@ -61,6 +62,12 @@ actor Pipeline {
         do {
             (me, meWords) = try await transcribeTrack(folder, "me", speaker: ownerName)
             (them, themWords) = try await transcribeTrack(folder, "them", speaker: "Them")
+            do {
+                if let cleaned = try await cleanMic(folder, me: meWords, them: themWords, speaker: ownerName) { (me, meWords) = cleaned }
+            } catch {
+                Log.info("echo removal failed, keeping the original mic: \(error.localizedDescription)")
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("me-clean.caf"))
+            }
         } catch {
             // Keep the audio and retry on a later launch; never save an empty transcript for a failure.
             meta.status = "failed"
@@ -94,7 +101,7 @@ actor Pipeline {
         // while anyone on the call talks first (their voices from your speakers), then split by voice.
         // Only with a saved voice: "the voice that talks most is you" picked the wrong person in testing, and a
         // wrong label is worse than none, so without a clear match your whole mic stays yours.
-        if Diarizer.enabled, Settings.splitMic, meWords.count >= 20, let saved = Voiceprint.load()?.embedding, let audio = trackURL(folder, "me") {
+        if Diarizer.enabled, Settings.splitMic, meWords.count >= 20, let saved = Voiceprint.load()?.embedding, let audio = trackURL(folder, "me-clean") ?? trackURL(folder, "me") {
             do {
                 let r = try await Diarizer.analyzeMic(url: audio, silence: remoteTurns)
                 let talk = Diarizer.talkTime(r.turns)
@@ -141,6 +148,7 @@ actor Pipeline {
         }
         compress(folder, "me.caf", "me.m4a")
         compress(folder, "them.caf", "them.m4a")
+        compress(folder, "me-clean.caf", "me-clean.m4a")
         await writeNotes(folder: folder, meta: &meta)
         if let name = meta.transcript {
             let title = meta.title ?? "\(meta.app) call", hasNotes = meta.notes == "done"
@@ -195,6 +203,45 @@ actor Pipeline {
         let caf = folder.appendingPathComponent(base + ".caf"), m4a = folder.appendingPathComponent(base + ".m4a")
         let url = FileManager.default.fileExists(atPath: caf.path) ? caf : m4a
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// On speakers your mic also hears the call. Removes it (call track as the reference), saves the cleaned mic
+    /// as me-clean.caf beside the original and returns its transcript. nil keeps the original: no echo found,
+    /// the setting is off, or the cleaned mic lost too much of your own speech.
+    private func cleanMic(_ folder: URL, me: [Transcriber.Word], them: [Transcriber.Word], speaker: String) async throws -> (segments: [Segment], words: [Transcriber.Word])? {
+        guard EchoCanceller.enabled, me.count >= 20, them.count >= 20,
+              let micURL = trackURL(folder, "me"), let callURL = trackURL(folder, "them") else { return nil }
+        let t0 = Date()
+        let mic = try AudioConverter().resampleAudioFile(micURL), call = try AudioConverter().resampleAudioFile(callURL)
+        guard let r = EchoCanceller.clean(mic: mic, call: call) else { return nil }
+        let out = folder.appendingPathComponent("me-clean.caf")
+        try Self.writeCAF(r.samples, to: out)
+        let cleaned = try await transcribeTrack(folder, "me-clean", speaker: speaker)
+        let kept = EchoCanceller.keptShare(original: me, cleaned: cleaned.words, call: them)
+        guard kept >= 0.85 else {
+            Log.info(String(format: "echo: cleaned mic kept only %.0f%% of your own words (%d -> %d mic words), using the original", kept * 100, me.count, cleaned.words.count))
+            try? FileManager.default.removeItem(at: out)
+            return nil
+        }
+        Log.info(String(format: "%@, kept %.0f%% of your words, %d -> %d mic words, %ds", r.summary, kept * 100, me.count, cleaned.words.count, Int(Date().timeIntervalSince(t0))))
+        return cleaned
+    }
+
+    static func writeCAF(_ samples: [Float], to url: URL) throws {
+        let f = try AVAudioFile(forWriting: url,
+                                settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000.0, AVNumberOfChannelsKey: 1,
+                                           AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false],
+                                commonFormat: .pcmFormatFloat32, interleaved: false)
+        let fmt = f.processingFormat
+        var i = 0
+        while i < samples.count {
+            let n = min(160_000, samples.count - i)
+            guard let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n)) else { break }
+            b.frameLength = AVAudioFrameCount(n)
+            samples.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress! + i, count: n) }
+            try f.write(from: b)
+            i += n
+        }
     }
 
     /// Throws on real failures (unreadable audio, speech model missing). A missing track is just empty.

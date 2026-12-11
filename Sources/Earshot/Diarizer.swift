@@ -156,6 +156,7 @@ enum Diarizer {
         out = out.compactMap { s in
             var s = s
             s.text = Vocabulary.applyFixes(s.text, fixes).trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.text.contains("  ") { s.text = s.text.replacingOccurrences(of: "  ", with: " ") }
             return s.text.isEmpty ? nil : s
         }
         return (out, names)
