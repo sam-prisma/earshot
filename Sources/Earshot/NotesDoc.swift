@@ -50,7 +50,7 @@ enum NotesDoc {
             when += " to \(time.string(from: end)) (\(max(1, Int(end.timeIntervalSince(meta.started) / 60))) min)"
         }
 
-        // Owner first, then everyone once: "Dustin" is dropped when "Dustin Solomon" is also there.
+        // Owner first, then everyone once: "Maya" is dropped when "Maya Chen" is also there.
         var people: [String] = []
         let all = ([owner] + names.values.sorted() + n.participants).map { Notes.clean($0, max: 60) }.filter { !$0.isEmpty }
         for p in all {
