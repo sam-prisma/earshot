@@ -216,15 +216,10 @@ actor Pipeline {
         guard let r = EchoCanceller.clean(mic: mic, call: call) else { return nil }
         let out = folder.appendingPathComponent("me-clean.caf")
         try Self.writeCAF(r.samples, to: out)
-        let cleaned = try await transcribeTrack(folder, "me-clean", speaker: speaker)
-        let kept = EchoCanceller.keptShare(original: me, cleaned: cleaned.words, call: them)
-        guard kept >= 0.85 else {
-            Log.info(String(format: "echo: cleaned mic kept only %.0f%% of your own words (%d -> %d mic words), using the original", kept * 100, me.count, cleaned.words.count))
-            try? FileManager.default.removeItem(at: out)
-            return nil
-        }
-        Log.info(String(format: "%@, kept %.0f%% of your words, %d -> %d mic words, %ds", r.summary, kept * 100, me.count, cleaned.words.count, Int(Date().timeIntervalSince(t0))))
-        return cleaned
+        let heard = try await transcribeTrack(folder, "me-clean", speaker: speaker).words
+        let words = EchoCanceller.dropResidue(heard, in: r)
+        Log.info(String(format: "%@, %d -> %d mic words (%d faint echo words dropped), %ds", r.summary, me.count, words.count, heard.count - words.count, Int(Date().timeIntervalSince(t0))))
+        return (Transcriber.segments(words, speaker: speaker), words)
     }
 
     static func writeCAF(_ samples: [Float], to url: URL) throws {

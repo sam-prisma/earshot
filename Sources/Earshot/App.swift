@@ -170,13 +170,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 do {
                     var samples = try AudioConverter().resampleAudioFile(URL(fileURLWithPath: a[i + 1]))
+                    var cleaned: EchoCanceller.Result?
                     if a.count > i + 3, let ref = try? AudioConverter().resampleAudioFile(URL(fileURLWithPath: a[i + 3])),
                        let r = EchoCanceller.clean(mic: samples, call: ref) {
                         Log.info("transcribe: \(r.summary)")
                         samples = r.samples
+                        cleaned = r
                     }
                     let t0 = Date()
-                    let (segs, _) = try await Transcriber.transcribeWithWords(samples: samples, speaker: "x")
+                    var (segs, words) = try await Transcriber.transcribeWithWords(samples: samples, speaker: "x")
+                    if let r = cleaned {
+                        let kept = EchoCanceller.dropResidue(words, in: r)
+                        Log.info("transcribe: \(words.count - kept.count) faint echo words dropped")
+                        words = kept
+                        segs = Transcriber.segments(words, speaker: "x")
+                    }
                     let text = segs.map { String(format: "[%7.2f] %@", $0.start, $0.text) }.joined(separator: "\n")
                     try text.write(toFile: a[i + 2], atomically: true, encoding: .utf8)
                     Log.info(String(format: "transcribe: %d segments in %.1fs", segs.count, Date().timeIntervalSince(t0)))

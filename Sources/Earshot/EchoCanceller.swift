@@ -13,6 +13,7 @@ enum EchoCanceller {
 
     struct Result {
         var samples: [Float]
+        var original: [Float] = []
         var delayMs: Int
         var reductionDB: Double
         var summary: String { String(format: "echo removed from mic (call heard %d ms late, %.0f dB quieter)", delayMs, reductionDB) }
@@ -30,7 +31,15 @@ enum EchoCanceller {
             Log.info(String(format: "echo: only %.1f dB removed, keeping the original mic", db))
             return nil
         }
-        return Result(samples: out + mic.dropFirst(n), delayMs: delay * 1000 / rate, reductionDB: db)
+        // Your own voice while the call is silent must come through untouched (the canceller has nothing to remove
+        // then). If it got much quieter, the cleanup is eating your speech: keep the original.
+        let own = ownSpeech(mic: mic, cleaned: out, call: call, delay: delay, n: n)
+        if own.seconds >= 10 && own.changeDB < -6 {
+            Log.info(String(format: "echo: your own voice came out %.1f dB quieter (%.0fs measured), keeping the original mic", -own.changeDB, own.seconds))
+            return nil
+        }
+        Log.info(String(format: "echo: your own voice changed %.1f dB over %.0fs where the call was silent", own.changeDB, own.seconds))
+        return Result(samples: out + mic.dropFirst(n), original: mic, delayMs: delay * 1000 / rate, reductionDB: db)
     }
 
     /// How late the call reaches the mic, from 10 ms loudness envelopes (0 to 800 ms, which covers Bluetooth).
@@ -91,6 +100,50 @@ enum EchoCanceller {
         return best
     }
 
+    /// Median loudness change of the mic where it is clearly louder than its noise floor and the call has been
+    /// silent for 0.3 s either side: that is you (or someone in your room), with no echo to remove.
+    static func ownSpeech(mic: [Float], cleaned: [Float], call: [Float], delay: Int, n: Int) -> (changeDB: Double, seconds: Double) {
+        let hop = rate / 50
+        let frames = n / hop
+        func energy(_ s: [Float], _ f: Int) -> Float {
+            var e: Float = 0
+            s.withUnsafeBufferPointer { vDSP_svesq($0.baseAddress! + f * hop, 1, &e, vDSP_Length(hop)) }
+            return e / Float(hop)
+        }
+        let m = (0..<frames).map { energy(mic, $0) }, c = (0..<frames).map { energy(cleaned, $0) }, k = (0..<frames).map { energy(call, $0) }
+        func floor(_ x: [Float]) -> Float { let nz = x.filter { $0 > 0 }.sorted(); return nz.isEmpty ? 0 : nz[nz.count / 10] }
+        let micFloor = floor(m), callFloor = floor(k)
+        let d = delay / hop, span = 15
+        var changes: [Double] = []
+        for j in 0..<frames where m[j] > micFloor * 30 && m[j] > 1e-7 {
+            let a = j - d - span, b = j - d + span
+            guard a >= 0, b < frames else { continue }
+            var quiet = true
+            for i in a...b where k[i] > callFloor * 4 + 1e-9 { quiet = false; break }
+            if quiet { changes.append(10 * log10(Double(max(c[j], 1e-12)) / Double(m[j]))) }
+        }
+        guard !changes.isEmpty else { return (0, 0) }
+        return (changes.sorted()[changes.count / 2], Double(changes.count) * Double(hop) / Double(rate))
+    }
+
+    /// Drops words that are leftover echo: where cleaning made the mic more than 20 dB quieter, what remains is a
+    /// faint trace of the call, which the engine turns into garbled words. You talking stays within a few dB.
+    static func dropResidue(_ words: [Transcriber.Word], in r: Result) -> [Transcriber.Word] {
+        guard !r.original.isEmpty else { return words }
+        func energy(_ s: [Float], _ a: Int, _ b: Int) -> Float {
+            guard b > a else { return 0 }
+            var e: Float = 0
+            s.withUnsafeBufferPointer { vDSP_svesq($0.baseAddress! + a, 1, &e, vDSP_Length(b - a)) }
+            return e
+        }
+        let n = min(r.samples.count, r.original.count)
+        return words.filter { w in
+            let a = max(0, min(n, Int(w.start * Double(rate)))), b = max(a, min(n, Int(max(w.end, w.start + 0.2) * Double(rate))))
+            let before = energy(r.original, a, b), after = energy(r.samples, a, b)
+            return before <= 0 || 10 * log10(Double(max(after, 1e-12)) / Double(before)) > -20
+        }
+    }
+
     /// Median drop in mic loudness while the call is loud, in dB.
     static func reduction(mic: [Float], cleaned: [Float], call: [Float], delay: Int, n: Int) -> Double {
         let hop = rate / 10
@@ -110,35 +163,6 @@ enum EchoCanceller {
         }
         guard !drops.isEmpty else { return 0 }
         return drops.sorted()[drops.count / 2]
-    }
-
-    /// Share of your own speech the cleaned mic kept. "Your own" = runs of 8+ words on the original mic that
-    /// never appear on the call track; each must still be there (as 3-word sequences) after cleaning.
-    static func keptShare(original: [Transcriber.Word], cleaned: [Transcriber.Word], call: [Transcriber.Word]) -> Double {
-        func norm(_ w: [Transcriber.Word]) -> [String] {
-            w.map { $0.text.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "'" } }.filter { !$0.isEmpty }
-        }
-        func grams(_ w: [String]) -> Set<String> {
-            w.count < 3 ? [] : Set((0..<(w.count - 2)).map { w[$0] + " " + w[$0 + 1] + " " + w[$0 + 2] })
-        }
-        let o = norm(original), c = norm(cleaned), callGrams = grams(norm(call)), cleanGrams = grams(c)
-        guard o.count >= 3 else { return 1 }
-        var onCall = [Bool](repeating: false, count: o.count)
-        for i in 0..<(o.count - 2) where callGrams.contains(o[i] + " " + o[i + 1] + " " + o[i + 2]) {
-            onCall[i] = true; onCall[i + 1] = true; onCall[i + 2] = true
-        }
-        var total = 0, kept = 0, i = 0
-        while i < o.count {
-            var j = i
-            while j < o.count && !onCall[j] { j += 1 }
-            if j - i >= 8 {
-                var hit = Set<Int>()
-                for k in i..<(j - 2) where cleanGrams.contains(o[k] + " " + o[k + 1] + " " + o[k + 2]) { hit.formUnion([k, k + 1, k + 2]) }
-                total += j - i; kept += hit.count
-            }
-            i = max(j, i + 1)
-        }
-        return total == 0 ? 1 : Double(kept) / Double(total)
     }
 }
 
