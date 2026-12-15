@@ -196,7 +196,7 @@ enum Notes {
         })
     }
 
-    /// Every speaker header in a transcript ("Sam", "Speaker 2", "Them").
+    /// Every speaker header in a transcript ("Alex", "Speaker 2", "Them").
     static func headerNames(in md: String) -> Set<String> {
         guard let re = try? NSRegularExpression(pattern: #"(?m)^\*\*([^*\n]{1,60})\*\* \[\d"#) else { return [] }
         return Set(re.matches(in: md, range: NSRange(md.startIndex..., in: md)).compactMap { m in
@@ -327,6 +327,7 @@ enum Notes {
         }
         let mapJSON = (try? JSONSerialization.data(withJSONObject: names, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         md = setFrontMatter(md, "speaker_names", mapJSON)
+        if let link = NotesDoc.link(in: original) { md = NotesDoc.withLinkLine(md, link) }
         md = applyCorrections(n.corrections ?? [], to: md)
         let people = n.participants.map { "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
         md = setFrontMatter(md, "participants", "[\(people)]")

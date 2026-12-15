@@ -4,7 +4,8 @@ import Foundation
 
 enum Log {
     static let dir: URL = {
-        let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Earshot")
+        let d = Paths.scratch?.appendingPathComponent("Logs")
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Earshot")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }()
@@ -47,12 +48,13 @@ enum Log {
 
 enum Paths {
     /// `--root <folder>` (test helpers only) points everything at a scratch copy instead of the real data.
-    static let root: URL = {
+    static var scratch: URL? = {
         if let i = CommandLine.arguments.firstIndex(of: "--root"), let p = CommandLine.arguments.dropFirst(i + 1).first {
             return URL(fileURLWithPath: p)
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Earshot")
+        return nil
     }()
+    static var root: URL { scratch ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Earshot") }
     static var transcripts: URL { root.appendingPathComponent("Transcripts") }
     static var audio: URL { root.appendingPathComponent("Audio") }
     static var index: URL { root.appendingPathComponent("index.jsonl") }
@@ -67,7 +69,7 @@ enum Paths {
 // MARK: - Settings
 
 enum Settings {
-    static let d = UserDefaults.standard
+    static var d = UserDefaults.standard
 
     static func registerDefaults() {
         d.register(defaults: [
@@ -89,8 +91,6 @@ enum Settings {
             "speechEngine": "parakeet",
             "echoCancel": true,
             "recentCount": 3,
-            "notesDoc": false,
-            "notesDocFaceTime": false,
         ])
     }
 

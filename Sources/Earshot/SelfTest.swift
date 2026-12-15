@@ -128,8 +128,8 @@ enum SelfTest {
                                 decisions: [], open_questions: [], for_you: .init(todos: [], waiting_on: []))
         let clean = Notes.sanitized(evil)
         let fakeTranscript = "## Transcript\n\n**Speaker 2** [00:00:01]\nhi\n\n**Speaker 3** [00:00:04]\nhello\n"
-        let names = Notes.acceptedNames(clean, transcript: fakeTranscript, owner: "Sam")
-        let rendered = Notes.render(clean, owner: "Sam", names: names, model: "test")
+        let names = Notes.acceptedNames(clean, transcript: fakeTranscript, owner: "Alex")
+        let rendered = Notes.render(clean, owner: "Alex", names: names, model: "test")
         let safe = !rendered.contains("<!--") && !rendered.contains("-->") && !rendered.contains("](") && !rendered.contains("<script")
             && !clean.title.contains("\n") && !rendered.contains("\n# heading") && !rendered.contains("rm]")
         out.append("notes sanitizer: \(safe ? "ok" : "FAIL")")

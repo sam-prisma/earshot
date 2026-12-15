@@ -11,15 +11,6 @@ import Foundation
 enum NotesDoc {
     static let batchTool = "mcp__claude_ai_Claude_Docs__batch"
     static let docsPrefix = "mcp__claude_ai_Claude_Docs"
-    static let maxAttempts = 3
-
-    /// Off by default: other people installed Earshot on a local-only promise. Settings > Notes turns it on.
-    static var enabled: Bool { Settings.d.bool(forKey: "notesDoc") }
-
-    /// FaceTime is usually personal, so it gets no doc unless `notesDocFaceTime` is on.
-    static func wanted(app: String) -> Bool {
-        enabled && (app != "FaceTime" || Settings.d.bool(forKey: "notesDocFaceTime"))
-    }
 
     /// Nil when ready, otherwise what is missing.
     static var problem: String? { CLI.find("claude") == nil ? "Claude Code not found" : nil }
@@ -282,10 +273,10 @@ enum NotesDoc {
         return nil
     }
 
-    // MARK: Notes kept for a retry
+    // MARK: Notes kept for an explicit request
 
-    static func saveNotes(_ n: MeetingNotes, folder: URL) {
-        if let d = try? JSONEncoder().encode(n) { try? d.write(to: folder.appendingPathComponent("notes.json"), options: .atomic) }
+    static func saveNotes(_ n: MeetingNotes, folder: URL) throws {
+        try JSONEncoder().encode(n).write(to: folder.appendingPathComponent("notes.json"), options: .atomic)
     }
 
     static func loadNotes(folder: URL) -> MeetingNotes? {

@@ -403,6 +403,12 @@ final class AppController: NSObject, NSMenuDelegate {
     // MARK: Detection loop
 
     private func tick() {
+        // A notification click may arrive in the accessory process or just before a login handoff.
+        // Only the regular app drains these explicit requests and owns the pipeline.
+        if let ids = Settings.d.stringArray(forKey: "pendingDocClicks"), !ids.isEmpty {
+            Settings.d.removeObject(forKey: "pendingDocClicks")
+            for id in ids { Task { await Pipeline.shared.requestDoc(id: id) } }
+        }
         let callers = CallDetector.activeCallers()
         let now = Date()
 
@@ -447,7 +453,7 @@ final class AppController: NSObject, NSMenuDelegate {
         guard let app = Participants.mainApp(for: s.bundleID) else { return }
         rosterBusy = true
         let pid = app.processIdentifier, browser = s.isBrowserCall
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let names = Participants.sample(pid: pid, isBrowser: browser)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -567,11 +573,25 @@ final class AppController: NSObject, NSMenuDelegate {
                 menu.addItem(it)
             }
         }
-        if let doc = TranscriptBuilder.latestNotesDoc(within: max(1, min(10, Settings.d.integer(forKey: "recentCount")))) {
-            let it = item("Copy Notes Link: \(Self.recentLabel(doc.title, doc.started))", #selector(copyNotesLink(_:)))
-            it.representedObject = doc.link
-            it.toolTip = "Copies the link to this call's notes doc. It is private until you share it in claude.ai."
-            menu.addItem(it)
+        let docs = NSMenu()
+        for r in recent {
+            let label = Self.recentLabel(r.title, r.started)
+            if let link = r.link, !link.isEmpty {
+                let copy = item("Copy Notes Link: \(label)", #selector(copyNotesLink(_:)))
+                copy.representedObject = link
+                docs.addItem(copy)
+            } else if let meta = SessionMeta.load(Paths.audio.appendingPathComponent(r.id)), meta.notes == "done",
+                      meta.notesDoc != "done", meta.notesDoc != "mismatch", meta.notesDoc != "unavailable" {
+                let make = item("Make Claude Doc: \(label)", #selector(makeDoc(_:)))
+                make.representedObject = r.id
+                make.toolTip = "Send just these notes to Claude Code to create a private Doc."
+                docs.addItem(make)
+            }
+        }
+        if !docs.items.isEmpty {
+            let top = NSMenuItem(title: "Claude Docs", action: nil, keyEquivalent: "")
+            top.submenu = docs
+            menu.addItem(top)
         }
         menu.addItem(item("All Transcripts", #selector(openFolder)))
         menu.addItem(item("Action Items", #selector(openActionItems)))
@@ -684,6 +704,11 @@ final class AppController: NSObject, NSMenuDelegate {
 
     @objc private func openTranscript(_ sender: NSMenuItem) {
         if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func makeDoc(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        Task { await Pipeline.shared.requestDoc(id: id) }
     }
 
     @objc private func copyNotesLink(_ sender: NSMenuItem) {
