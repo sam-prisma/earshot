@@ -32,6 +32,7 @@ final class Notify: NSObject, UNUserNotificationCenterDelegate {
         content.categoryIdentifier = "recordingOff"
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "recordingOff", content: content, trigger: nil)) { error in
             if let error { Log.info("reminder failed: \(error)") }
+            else { Log.info("recording reminder sent: \(app)") }
         }
     }
 

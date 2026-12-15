@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - Log
@@ -18,17 +19,21 @@ enum Log {
     }()
 
     static func info(_ s: String) {
-        let line = "\(fmt.string(from: Date())) \(s)\n"
+        let now = Date()
         q.async {
+            // Both processes rotate the same log. Lock a stable sibling, since rotation
+            // replaces the log inode. Closing the descriptor releases the lock.
+            let lock = open(dir.appendingPathComponent(".log.lock").path, O_CREAT | O_WRONLY | O_CLOEXEC, 0o600)
+            guard lock >= 0 else { return }
+            defer { close(lock) }
+            while flock(lock, LOCK_EX) != 0 { if errno != EINTR { return } }
             rotateIfNeeded()
-            // Throwing APIs only: a full disk must never crash the app through logging.
-            if FileManager.default.fileExists(atPath: url.path), let h = try? FileHandle(forWritingTo: url) {
-                _ = try? h.seekToEnd()
-                try? h.write(contentsOf: Data(line.utf8))
-                try? h.close()
-            } else {
-                try? Data(line.utf8).write(to: url)
-            }
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let line = "\(fmt.string(from: now)) \(s)\n"
+            try? file.write(contentsOf: Data(line.utf8))
+            try? file.close()
         }
     }
 
@@ -39,8 +44,7 @@ enum Log {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int,
               size > 5_000_000 else { return }
         let old = dir.appendingPathComponent("earshot.1.log")
-        try? FileManager.default.removeItem(at: old)
-        try? FileManager.default.moveItem(at: url, to: old)
+        _ = rename(url.path, old.path)
     }
 }
 

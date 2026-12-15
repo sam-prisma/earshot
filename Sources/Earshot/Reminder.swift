@@ -24,6 +24,31 @@ struct ReminderGate {
     }
 }
 
+/// The distributed notification is only a wake-up. A recorder still starting can
+/// consume the same request once its controller is ready. Never target a later launch.
+struct SettingsReopen {
+    static let wake = Notification.Name("Earshot.showSettings")
+    private let key = "pendingSettingsReopen"
+    let defaults: UserDefaults
+
+    func send(to pid: pid_t, from sender: pid_t, now: Date = Date()) {
+        defaults.set(["target": pid, "sender": sender, "sent": now], forKey: key)
+        defaults.synchronize()
+    }
+
+    func take(for pid: pid_t, now: Date = Date()) -> pid_t? {
+        guard let request = defaults.dictionary(forKey: key),
+              let sent = request["sent"] as? Date else { return nil }
+        guard (0...10).contains(now.timeIntervalSince(sent)) else {
+            defaults.removeObject(forKey: key)
+            return nil
+        }
+        guard request["target"] as? pid_t == pid else { return nil }
+        defaults.removeObject(forKey: key)
+        return request["sender"] as? pid_t
+    }
+}
+
 enum ReminderAgent {
     static let argument = "--reminder-only"
     static var isObserver: Bool { CommandLine.arguments.contains(argument) }

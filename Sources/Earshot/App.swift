@@ -149,6 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Settings.registerDefaults()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.systemPoweringOff = true
+        }
         if ReminderAgent.isObserver {
             ReminderAgent.observe()
             return
@@ -261,23 +264,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         src.resume()
         termSource = src
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.systemPoweringOff = true
-        }
         Log.info("process: XPC_SERVICE_NAME=\(ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] ?? "-")")
 
         controller = AppController()
         controller?.start()
+        DistributedNotificationCenter.default().addObserver(forName: SettingsReopen.wake, object: nil, queue: .main) { [weak self] _ in
+            self?.controller?.checkReopen()
+        }
+        controller?.checkReopen()
     }
 
     /// Cmd+Q (easy to hit after a Dock click makes Earshot frontmost) and Dock > Quit ask first, since a quit
     /// Earshot records nothing. Logout, restart and shutdown, and Quit from Earshot's own menu, don't ask.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller, Settings.confirmQuit, !controller.quitFromMenu, !systemPoweringOff else { return .terminateNow }
-        // Any quit reason at all means logout, restart, shutdown or an installer: never block those.
-        if NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        // Never redirect system termination, including logout, shutdown and updates.
+        if systemPoweringOff || event?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil {
             return .terminateNow
         }
+        if ReminderAgent.isObserver, event?.eventClass == kCoreEventClass, event?.eventID == kAEQuitApplication,
+           let recorder = ReminderAgent.recorder {
+            // An ordinary Quit addressed to the bundle can reach the helper too.
+            // Keep it running and let the recorder handle confirmation and cleanup.
+            sender.yieldActivation(to: recorder)
+            if recorder.terminate() { return .terminateCancel }
+        }
+        guard let controller, Settings.confirmQuit, !controller.quitFromMenu else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Quit Earshot?"
         alert.informativeText = "Calls won't be recorded until you open Earshot again. To stop for a while, pause instead."
@@ -296,11 +308,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Clicking the Dock icon opens Earshot's menu (it has no window).
+    /// LaunchServices can send a Dock, Finder or Spotlight reopen to either copy.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Opening Earshot again (Dock, Finder, Spotlight) shows Settings; the menu bar icon has everything else.
-        if ReminderAgent.isObserver { ReminderAgent.openRecorder(); return false }
-        if let c = controller { SettingsWindow.shared.app = c; SettingsWindow.shared.show() }
+        if ReminderAgent.isObserver {
+            guard let recorder = ReminderAgent.recorder else { ReminderAgent.openRecorder(); return false }
+            sender.yieldActivation(to: recorder)
+            SettingsReopen(defaults: Settings.d).send(to: recorder.processIdentifier, from: getpid())
+            DistributedNotificationCenter.default().postNotificationName(SettingsReopen.wake, object: nil,
+                                                                          userInfo: nil, deliverImmediately: true)
+        } else if let controller {
+            controller.showSettings()
+        } else if sender.activationPolicy() == .regular {
+            SettingsReopen(defaults: Settings.d).send(to: getpid(), from: getpid())
+        }
         return false
     }
 
@@ -401,7 +421,17 @@ final class AppController: NSObject, NSMenuDelegate {
 
     // MARK: Detection loop
 
+    func checkReopen() {
+        guard let sender = SettingsReopen(defaults: Settings.d).take(for: getpid()) else { return }
+        if sender != getpid(), let helper = NSRunningApplication(processIdentifier: sender),
+           helper.bundleIdentifier == Bundle.main.bundleIdentifier, helper.activationPolicy == .accessory {
+            NSRunningApplication.current.activate(from: helper)
+        }
+        showSettings()
+    }
+
     private func tick() {
+        checkReopen()   // fallback if macOS dropped the distributed notification
         // A notification click may arrive in the accessory process or just before a login handoff.
         // Only the regular app drains these explicit requests and owns the pipeline.
         if let ids = Settings.d.stringArray(forKey: "pendingDocClicks"), !ids.isEmpty {
@@ -602,7 +632,7 @@ final class AppController: NSObject, NSMenuDelegate {
             menu.addItem(item("Allow Participant Names…", #selector(allowParticipantsTapped)))
         }
         menu.addItem(.separator())
-        let settings = item("Settings…", #selector(settingsTapped))
+        let settings = item("Settings…", #selector(showSettings))
         settings.keyEquivalent = ","
         menu.addItem(settings)
         menu.addItem(item("Quit Earshot", #selector(quitTapped)))
@@ -759,7 +789,7 @@ final class AppController: NSObject, NSMenuDelegate {
 
 
 
-    @objc private func settingsTapped() { SettingsWindow.shared.app = self; SettingsWindow.shared.show() }
+    @objc func showSettings() { SettingsWindow.shared.app = self; SettingsWindow.shared.show() }
     @objc private func notesSettingsTapped() { SettingsWindow.shared.app = self; SettingsWindow.shared.show(.notes) }
 
     // Hooks for the settings window.
