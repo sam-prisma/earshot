@@ -29,9 +29,11 @@ final class Updates: ObservableObject {
     static let shared = Updates()
     static let build = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
     static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+    // Build 8 can still be confirming this launch. Keep its worker and its
+    // state files separate so the first public check cannot interrupt it.
     private let directory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Earshot/Updates")
-    private var job: String { (Bundle.main.bundleIdentifier ?? "Earshot") + ".updater" }
+        .appendingPathComponent("Library/Application Support/Earshot/Updates/public")
+    private var job: String { (Bundle.main.bundleIdentifier ?? "Earshot") + ".updater.public" }
     @Published private(set) var offer: UpdateOffer?
     @Published private(set) var state = ""
     @Published private(set) var waiting = false
@@ -44,9 +46,7 @@ final class Updates: ObservableObject {
         switch state {
         case "checking": return "Checking for updates…"
         case "current": return "Earshot is up to date."
-        case "offline": return "Can’t reach GitHub. Check your internet connection and try again."
-        case "signin": return "Sign in to GitHub on this Mac, then check again."
-        case "denied": return "Your GitHub accounts don’t have access. Accept the invitation and try again."
+        case "unavailable": return "Earshot can’t reach the update site right now."
         case "tools": return "Install or update Apple’s Command Line Tools to get Swift 6.2 or later."
         case "space": return "Free up at least 3 GB of disk space and try again."
         case "source", "history": return "The update source or its history changed unexpectedly. Use the manual update instructions."
@@ -60,7 +60,22 @@ final class Updates: ObservableObject {
         }
     }
 
+    /// Build 8 approvals and notification IDs apply only to its original source.
+    static func migrateUpdateState(in defaults: UserDefaults) -> [String] {
+        guard !defaults.bool(forKey: "usesPublicUpdates") else { return [] }
+        let build = defaults.integer(forKey: "notifiedBuild")
+        for key in ["queuedUpdateRevision", "installInProgress", "notifiedBuild", "lastUpdateCheck"] {
+            defaults.removeObject(forKey: key)
+        }
+        defaults.set(true, forKey: "usesPublicUpdates")
+        return ["update-\(build)", "update-failed"]
+    }
+
     func start() {
+        let retired = Self.migrateUpdateState(in: Settings.d)
+        if !retired.isEmpty {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: retired)
+        }
         refresh()
         if let approved = Settings.d.string(forKey: "queuedUpdateRevision") {
             if !working, approved == offer?.revision { waiting = true }
@@ -77,6 +92,7 @@ final class Updates: ObservableObject {
 
     func check() {
         guard !working, !waiting else { return }
+        offer = nil
         Settings.d.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
         launch(["check", String(Self.build)], phase: "checking")
     }
@@ -153,11 +169,11 @@ final class Updates: ObservableObject {
         }
         if Settings.d.bool(forKey: "installInProgress") {
             Settings.d.removeObject(forKey: "installInProgress")
-            if state != "updated" && state != "current" {
+            if !["updated", "current", "unavailable"].contains(state) {
                 notify(title: "Earshot couldn’t update", body: message, id: "update-failed")
             }
         }
-        offer = ["source", "history"].contains(state) ? nil : UpdateOffer(read("offer"), installed: Self.build)
+        offer = ["source", "history", "unavailable"].contains(state) ? nil : UpdateOffer(read("offer"), installed: Self.build)
         guard let offer, state == "available", Settings.d.integer(forKey: "notifiedBuild") < offer.build else { return }
         Settings.d.set(offer.build, forKey: "notifiedBuild")
         notify(title: "Earshot \(offer.version) is available", body: offer.summary, id: "update-\(offer.build)")
