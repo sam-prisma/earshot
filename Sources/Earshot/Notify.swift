@@ -87,6 +87,9 @@ final class Notify: NSObject, UNUserNotificationCenterDelegate {
         case "openDoc":
             if let link, let url = URL(string: link) { NSWorkspace.shared.open(url) }
         default:
+            if info["update"] as? Bool == true {
+                DispatchQueue.main.async { _ = NSApp.delegate?.applicationShouldHandleReopen?(NSApp, hasVisibleWindows: false) }
+            }
             if let path = info["file"] as? String { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
         }
         done()

@@ -176,6 +176,8 @@ private struct Note: View {
 }
 
 struct GeneralPane: View {
+    @ObservedObject private var updates = Updates.shared
+    @AppStorage("automaticUpdates") private var automaticUpdates = true
     @ObservedObject var model: SettingsModel
     @AppStorage("autoRecord") private var autoRecord = true
     @AppStorage("recordingReminders") private var reminders = true
@@ -186,6 +188,31 @@ struct GeneralPane: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack {
+                    Text("Earshot \(Updates.version) (build \(Updates.build))")
+                    Spacer()
+                    Button("Check for Updates…") { updates.check() }.disabled(updates.working || updates.waiting)
+                }
+                Toggle("Check for updates automatically", isOn: $automaticUpdates)
+                if let offer = updates.offer {
+                    Text("Earshot \(offer.version) is available").bold()
+                    Note(offer.summary)
+                    if updates.waiting {
+                        Button("Cancel Installation") { updates.cancelWait() }
+                    } else if !updates.working {
+                        Button("Install Update") { updates.requestInstall() }
+                        Note("If you’re on a call, recording or processing notes, installation waits until you finish.")
+                    }
+                }
+                if !updates.message.isEmpty {
+                    HStack {
+                        if updates.working { ProgressView().controlSize(.small) }
+                        Note(updates.message)
+                    }
+                }
+            } header: { Text("Updates") }
+
             Section {
                 Toggle("Record calls automatically", isOn: $autoRecord)
                     .onChange(of: autoRecord) { _, _ in model.app?.refreshIcon() }

@@ -30,6 +30,7 @@ actor Pipeline {
         let makeDoc: Bool
     }
     private var queued = Set<Work>()
+    var hasWork: Bool { !queued.isEmpty }
 
     private func busy(_ folder: URL) -> Bool {
         let path = folder.standardizedFileURL.path

@@ -5,6 +5,9 @@ import ServiceManagement
 @main
 enum EarshotMain {
     static func main() {
+        if CommandLine.arguments.contains("--update-idle") {
+            exit(ProcessRole.recorder.otherPID == nil && CallDetector.activeCallers().isEmpty ? 0 : 1)
+        }
         let observer = ReminderAgent.isObserver
         if !isUtility {
             let role = observer ? ProcessRole.reminder : ProcessRole.recorder
@@ -390,6 +393,7 @@ final class AppController: NSObject, NSMenuDelegate {
 
         Settings.d.removeObject(forKey: "recordingPID")
         Notify.shared.setUp()
+        Updates.shared.start()
         ReminderAgent.configure(Settings.reminders)
         Vocabulary.ensureFile()
         Profile.ensureFile()
@@ -417,6 +421,7 @@ final class AppController: NSObject, NSMenuDelegate {
         timer?.tolerance = 0.5
         maintenanceTimer = Timer.scheduledTimer(withTimeInterval: Settings.maintenanceSeconds, repeats: true) { [weak self] _ in
             guard let self else { return }
+            Updates.shared.checkIfDue()
             let live = self.session?.folder
             Task { await Pipeline.shared.maintenance(live: live) }
             // Running as a plain app although the agent is on (a hand-off fell back): try again while idle,
@@ -458,6 +463,22 @@ final class AppController: NSObject, NSMenuDelegate {
         showSettings()
     }
 
+    private func checkUpdateHandoff() {
+        Task { @MainActor in
+            let queued = await Pipeline.shared.hasWork
+            guard UpdateOffer.canInstall(recording: session != nil, processing: processing > 0 || queued,
+                                         calling: !CallDetector.activeCallers().isEmpty) else { return }
+            let updates = Updates.shared
+            if updates.state == "ready" {
+                shutdown()
+                Log.info("quit: installing update")
+                Log.flush()
+                exit(0)
+            }
+            updates.proceedWhenIdle()
+        }
+    }
+
     private func tick() {
         checkReopen()   // fallback if macOS dropped the distributed notification
         // A notification click may arrive in the accessory process or just before a login handoff.
@@ -466,6 +487,9 @@ final class AppController: NSObject, NSMenuDelegate {
             Settings.d.removeObject(forKey: "pendingDocClicks")
             for id in ids { Task { await Pipeline.shared.requestDoc(id: id) } }
         }
+        let updates = Updates.shared
+        if updates.working { updates.refresh() }
+        if updates.needsIdle { checkUpdateHandoff() }
         let callers = CallDetector.activeCallers()
         let now = Date()
 
@@ -660,6 +684,10 @@ final class AppController: NSObject, NSMenuDelegate {
             menu.addItem(item("Allow Participant Names…", #selector(allowParticipantsTapped)))
         }
         menu.addItem(.separator())
+        if let offer = Updates.shared.offer {
+            menu.addItem(item("Earshot \(offer.version) Available…", #selector(showSettings)))
+        }
+        menu.addItem(item("Check for Updates…", #selector(checkUpdates)))
         let settings = item("Settings…", #selector(showSettings))
         settings.keyEquivalent = ","
         menu.addItem(settings)
@@ -817,6 +845,7 @@ final class AppController: NSObject, NSMenuDelegate {
 
 
 
+    @objc private func checkUpdates() { showSettings(); Updates.shared.check() }
     @objc func showSettings() { SettingsWindow.shared.app = self; SettingsWindow.shared.show() }
     @objc private func notesSettingsTapped() { SettingsWindow.shared.app = self; SettingsWindow.shared.show(.notes) }
 

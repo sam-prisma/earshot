@@ -91,11 +91,16 @@ Tell everyone before recording and get permission. Here’s what happens to the 
 - **Call details.** With permission, Earshot checks Chrome tab URLs and titles to name browser calls. It looks for names in the call app’s windows during recording. These guesses can include interface text. Learn My Voice uses a temporary recording and keeps a numeric voice signature in `.voiceprint.json`. Choose **Speakers > Forget** to remove it.
 - **Notes.** After transcription, on retries and when you redo notes, Earshot gives the selected provider the transcript text with its file header (including call details and any existing Doc link), your profile, vocabulary terms and up to 40 names or labels from the call window. This goes to Claude through Claude Code, to OpenAI through Codex, or to the API server you chose. A fully local server and model can process it on your Mac. Earshot also contacts a configured API server for its model list at startup and when you choose **Find Models**. API keys are kept in the login keychain.
 - **Claude Docs.** Only **Make Claude Doc** sends a separate request through Claude Code to create a Doc on its signed-in claude.ai account. It includes the call title, app, date and times, names, summary, topics, next steps, decisions and questions. Earshot leaves out the transcript, audio and separate personal task list. This request goes to Claude even with local notes. The Doc is private until you share it. Copying the link alone doesn’t grant access.
+- **Updates.** Once a day while Earshot is open, and whenever you choose **Check for Updates…**, Earshot asks GitHub for the latest source on the main branch. GitHub sees your network address and the repository request. Earshot tries without signing in first, then uses existing Git or GitHub CLI sign-ins if access is restricted. These checks send no call audio, transcripts or notes. Turn off daily checks in **Settings > General**.
 - **Files.** Recordings, session details, transcripts, notes, profile and vocabulary live in `~/Documents/Earshot`. Check whether iCloud or another service syncs your Documents folder. Short or silent automatic recordings can go to Trash. By default, completed calls’ audio folders go to Trash after 30 days, along with the saved notes data needed to make a new Doc. Change this under **General > Keep call audio**. Transcript files, their notes and existing links stay. Notifications can show titles, logs may contain names, links or error text, and Earshot caches the most recent Claude Docs response, which can contain notes.
 
 ## Update or uninstall
 
-To update, finish any recording and wait for processing to finish. Then run this in Terminal. The update restarts Earshot.
+Choose **Check for Updates…** from the wave menu or **Settings > General**. You’ll see your version, what changed and an **Install Update** button if a newer build is available. Automatic checks are on by default. They never install an update for you.
+
+Click **Install Update** when you’re ready. Earshot waits for calls and notes to finish. It builds the update on this Mac using your existing signing certificate, then restarts. This can take several minutes. You can see progress in General. The updater keeps its own copy of the source, separate from your downloaded folder.
+
+If your version doesn’t have this button or the update fails, wait until recording and processing finish and run this in Terminal. The installer restarts Earshot from Applications, or your home Applications folder if needed.
 
 ```bash
 cd ~/earshot && git pull --ff-only && scripts/build.sh --install
@@ -106,12 +111,12 @@ To uninstall, open **Settings > General**. Turn off **Remind me when recording i
 In Finder, press **Command + Shift + G** to go to each location. The `~` means your home folder.
 
 1. Move Earshot from **Applications** (or the Applications folder in your home folder) and the downloaded `~/earshot` folder to Trash. If a switch failed, check `~/Library/LaunchAgents` for files ending in `.earshot.reminder.plist` or `.earshot.keepalive.plist`. Move those files to Trash and sign out of the Mac and back in.
-2. To remove settings and diagnostics, move the file ending in `.earshot.plist` in `~/Library/Preferences`, plus `~/Library/Logs/Earshot` and `~/Library/Caches/Earshot`, to Trash. Remove `~/Library/Application Support/FluidAudio` only if no other app uses it. In Keychain Access, remove **Earshot notes API** entries and the **Earshot Local Signing** certificate and associated private key if no longer needed.
+2. To remove settings and diagnostics, move the file ending in `.earshot.plist` in `~/Library/Preferences`, plus `~/Library/Application Support/Earshot/Updates`, `~/Library/Logs/Earshot` and `~/Library/Caches/Earshot`, to Trash. Remove `~/Library/Application Support/FluidAudio` only if no other app uses it. In Keychain Access, remove **Earshot notes API** entries and the **Earshot Local Signing** certificate and associated private key if no longer needed.
 3. **Keep `~/Documents/Earshot` unless you want to remove your calls and notes too.** Back it up before removing it. Removing local files leaves online Docs in Claude. Manage those separately in claude.ai.
 
 ## Build and check
 
-From the downloaded folder, `scripts/build.sh` builds and signs `build/Earshot.app` without installing it. Run `swift test -c release --disable-xctest --no-parallel` for the reminder and Doc checks using fictional data. The app log is `~/Library/Logs/Earshot/earshot.log`.
+From the downloaded folder, `scripts/build.sh` builds and signs `build/Earshot.app` without installing it. Run `swift test -c release --disable-xctest --no-parallel` for the recorder, reminder, Doc and update checks using fictional data. The app log is `~/Library/Logs/Earshot/earshot.log`.
 
 ## Credits
 
