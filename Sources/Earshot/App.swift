@@ -8,9 +8,10 @@ enum EarshotMain {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        let background = ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice", "--transcribe"].contains { CommandLine.arguments.contains($0) }
+        let background = ReminderAgent.isObserver || ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice", "--transcribe"].contains { CommandLine.arguments.contains($0) }
         app.setActivationPolicy(background ? .accessory : .regular)   // Dock icon for the real app, none for test helpers
         app.mainMenu = mainMenu()
+        if !background || ReminderAgent.isObserver { Notify.shared.installDelegate() }
         app.run()
     }
 
@@ -135,7 +136,7 @@ enum LoginAgent {
         Settings.d.synchronize()
         Log.info("opened outside launchd (XPC_SERVICE_NAME=\(ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] ?? "-")), handing off to the launch agent")
         // Kickstart's exit code doesn't prove a copy came up, so check for one afterwards.
-        relaunch(after: "while /bin/kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /bin/launchctl kickstart \(domain)/\(label); sleep 4; /usr/bin/pgrep -x Earshot >/dev/null || /usr/bin/open -g -n \"$0\" --args --no-handoff")
+        relaunch(after: "while /bin/kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /bin/launchctl kickstart \(domain)/\(label); sleep 4; /bin/launchctl print \(domain)/\(label) | /usr/bin/grep -q '^[[:space:]]*pid = [0-9]' || /usr/bin/open -g -n \"$0\" --args --no-handoff")
         Log.flush()
         exit(0)
     }
@@ -148,6 +149,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Settings.registerDefaults()
+        if ReminderAgent.isObserver {
+            ReminderAgent.observe()
+            return
+        }
         if CommandLine.arguments.contains("--selftest") {
             Task {
                 await SelfTest.run()
@@ -295,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Clicking the Dock icon opens Earshot's menu (it has no window).
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Opening Earshot again (Dock, Finder, Spotlight) shows Settings; the menu bar icon has everything else.
+        if ReminderAgent.isObserver { ReminderAgent.openRecorder(); return false }
         if let c = controller { SettingsWindow.shared.app = c; SettingsWindow.shared.show() }
         return false
     }
@@ -312,7 +318,9 @@ final class AppController: NSObject, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var timer: Timer?
-    private var session: Session?
+    private var session: Session? {
+        didSet { Settings.d.set(session == nil ? 0 : getpid(), forKey: "recordingPID") }
+    }
     private var candidateSince: Date?
     private var lastCallerSeen = Date()
     private var suppressUntilMicFree = false   // after a manual stop/discard, don't restart on the same call
@@ -332,7 +340,9 @@ final class AppController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
         updateIcon()
 
+        Settings.d.removeObject(forKey: "recordingPID")
         Notify.shared.setUp()
+        ReminderAgent.configure(Settings.reminders)
         Vocabulary.ensureFile()
         Profile.ensureFile()
         // Look up the notes CLIs once off the main thread (a login-shell lookup can take a moment).

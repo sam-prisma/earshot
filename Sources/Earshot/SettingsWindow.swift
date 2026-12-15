@@ -177,6 +177,7 @@ private struct Note: View {
 struct GeneralPane: View {
     @ObservedObject var model: SettingsModel
     @AppStorage("autoRecord") private var autoRecord = true
+    @AppStorage("recordingReminders") private var reminders = true
     @AppStorage("recentCount") private var recentCount = 3
     @AppStorage("keepAudioDays") private var keepAudioDays = 30
     @AppStorage("speechEngine") private var speechEngine = "parakeet"
@@ -188,6 +189,9 @@ struct GeneralPane: View {
                 Toggle("Record calls automatically", isOn: $autoRecord)
                     .onChange(of: autoRecord) { _, _ in model.app?.refreshIcon() }
                 Note("Starts when Zoom, Teams, Meet, Slack, FaceTime or another call app is using your mic, and stops when the call ends. Nothing joins the call.")
+                Toggle("Remind me when recording is off", isOn: $reminders)
+                    .onChange(of: reminders) { _, on in ReminderAgent.configure(on) }
+                Note("A background helper checks for calls even after you quit. It stays quiet during a pause. Only you can turn recording back on.")
             } header: { Text("Recording") }
 
             Section {
@@ -222,7 +226,7 @@ struct GeneralPane: View {
 
             Section {
                 Toggle("Open Earshot at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
-                Note("Recommended. Earshot also restarts itself if it ever crashes, so no call is missed.")
+                Note("Earshot also restarts after a crash.")
                 HStack {
                     Button("Check Permissions") { model.app?.showPermissions() }
                     Button("Open Log") { NSWorkspace.shared.open(Log.url) }

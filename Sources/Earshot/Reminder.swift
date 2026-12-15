@@ -1,0 +1,100 @@
+import AppKit
+
+/// One observer owns the whole call, including across quits and relaunches of the recorder.
+/// A brief mic dropout resets the initial hold but does not count as another call.
+struct ReminderGate {
+    private var since: Date?
+    private var quietSince: Date?
+    var notified = false
+
+    mutating func check(now: Date, caller: CallCandidate?, recorderRunning: Bool, autoRecord: Bool,
+                        recording: Bool, paused: Bool, hold: Double, grace: Double) -> Bool {
+        guard caller != nil else {
+            since = nil
+            if quietSince == nil { quietSince = now }
+            if now.timeIntervalSince(quietSince!) >= grace { notified = false }
+            return false
+        }
+        quietSince = nil
+        if since == nil { since = now }
+        guard !notified, !paused, !recording, !recorderRunning || !autoRecord,
+              now.timeIntervalSince(since!) >= hold else { return false }
+        notified = true
+        return true
+    }
+}
+
+enum ReminderAgent {
+    static let argument = "--reminder-only"
+    static var isObserver: Bool { CommandLine.arguments.contains(argument) }
+    static var label: String { (Bundle.main.bundleIdentifier ?? "Earshot") + ".reminder" }
+    static var plist: URL { LoginAgent.plistURL.deletingLastPathComponent().appendingPathComponent(label + ".plist") }
+    static var job: String { "\(LoginAgent.domain)/\(label)" }
+
+    static func configure(_ on: Bool) {
+        let loaded = LoginAgent.launchctl(["print", job]) == 0
+        do {
+            if !on {
+                Settings.d.removeObject(forKey: "reminderSent")
+                if loaded { LoginAgent.launchctl(["bootout", job]) }
+                if FileManager.default.fileExists(atPath: plist.path) { try FileManager.default.removeItem(at: plist) }
+                Notify.clearReminder()
+                return
+            }
+            guard let path = Bundle.main.executablePath, let id = Bundle.main.bundleIdentifier else { return }
+            let data = try PropertyListSerialization.data(fromPropertyList: [
+                "Label": label, "ProgramArguments": [path, argument], "AssociatedBundleIdentifiers": [id],
+                "KeepAlive": true, "ProcessType": "Background", "LimitLoadToSessionType": "Aqua",
+            ] as [String: Any], format: .xml, options: 0)
+            if (try? Data(contentsOf: plist)) != data {
+                try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: plist, options: .atomic)
+                if loaded { LoginAgent.launchctl(["bootout", job]) }
+            } else if loaded { return }
+            let status = LoginAgent.launchctl(["bootstrap", LoginAgent.domain, plist.path])
+            if status != 0 { Log.info("reminder agent bootstrap failed: \(status)") }
+        } catch { Log.info("reminder agent setup failed: \(error)") }
+    }
+
+    static var recorder: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .first { $0.activationPolicy == .regular && !$0.isTerminated }
+    }
+
+    /// Only in response to the person opening Earshot or choosing a notification action.
+    static func openRecorder() {
+        guard isObserver, recorder == nil else { return }
+        if LoginAgent.enabled, LoginAgent.launchctl(["kickstart", "\(LoginAgent.domain)/\(LoginAgent.label)"]) == 0 { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
+    }
+
+    /// Never runs onboarding, opens a track, reads window titles or asks for any permission.
+    static func observe() {
+        var gate = ReminderGate(notified: Settings.d.bool(forKey: "reminderSent"))
+        var visible = gate.notified
+        let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+            guard Settings.reminders else { return }
+            let app = recorder
+            let auto = Settings.autoRecord
+            // No second Core Audio poll during normal use. After a banner we track the end of
+            // this call even if the user just switched recording back on.
+            if app != nil, auto, !gate.notified { gate = ReminderGate(); return }
+            let caller = CallDetector.activeCallers().first
+            let now = Date()
+            let recording = app.map { Int($0.processIdentifier) == Settings.d.integer(forKey: "recordingPID") } ?? false
+            let paused = (Settings.pausedUntil ?? .distantPast) > now
+            let wasSent = gate.notified
+            let send = gate.check(now: now, caller: caller, recorderRunning: app != nil, autoRecord: auto,
+                                  recording: recording, paused: paused, hold: Settings.startHoldSeconds, grace: Settings.endGraceSeconds)
+            if wasSent != gate.notified { Settings.d.set(gate.notified, forKey: "reminderSent") }
+            if send, let caller { Notify.shared.recordingOff(app: caller.name); visible = true }
+            if visible && (!gate.notified || recording || paused || (app != nil && auto)) {
+                Notify.clearReminder()
+                visible = false
+            }
+        }
+        timer.tolerance = 0.75
+    }
+}

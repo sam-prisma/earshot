@@ -32,6 +32,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Accelerate"),
             ]
-        )
+        ),
+        .testTarget(name: "EarshotTests", dependencies: ["Earshot"], swiftSettings: [.swiftLanguageMode(.v5)])
     ]
 )

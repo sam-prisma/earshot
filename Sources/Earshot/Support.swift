@@ -72,6 +72,7 @@ enum Settings {
     static func registerDefaults() {
         d.register(defaults: [
             "autoRecord": true,
+            "recordingReminders": true,
             "launchAtLogin": true,
             "keepAudioDays": 30,
             "minSeconds": 60.0,
@@ -93,6 +94,7 @@ enum Settings {
         ])
     }
 
+    static var reminders: Bool { d.bool(forKey: "recordingReminders") }
     static var autoRecord: Bool {
         get { d.bool(forKey: "autoRecord") }
         set { d.set(newValue, forKey: "autoRecord") }
