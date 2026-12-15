@@ -19,7 +19,7 @@ codesign --verify "$source_app"
 update=false
 if [[ "${2:-}" == --update ]]; then
   update=true
-  [[ "$3" == "$dest" || "$3" == "$user_app" ]] || exit 1
+  [[ "$3" == "$dest" || "$3" == "$user_app" ]] || { echo "Update must start from an installed copy." >&2; exit 1; }
 fi
 stage=$(mktemp -d "$(dirname "$dest")/.earshot.XXXXXXXX")
 rollback=false
@@ -56,7 +56,10 @@ for job in reminder keepalive; do
 done
 # Never signal a recorder during an in-app update. It authorizes the handoff
 # itself after checking its queues. Recheck for new calls after staging.
-if $update; then "$3/Contents/MacOS/Earshot" --update-idle || exit 1; fi
+if $update && ! "$3/Contents/MacOS/Earshot" --update-idle; then
+  echo "Earshot could not confirm it was still idle after staging." >&2
+  exit 1
+fi
 launchctl bootout "$domain/$label.reminder" 2>/dev/null || true
 if ! $update; then
   pkill -u "$(id -u)" -x Earshot 2>/dev/null || true

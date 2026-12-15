@@ -13,7 +13,25 @@ mode=$1
 previous=${4:-}
 mkdir -p "$base"
 cd "$base"
-status() { printf '%s\n' "$1" > "$base/state.tmp"; mv "$base/state.tmp" "$base/state"; }
+log=
+if [[ "$mode" == install ]]; then
+  log="$HOME/Library/Logs/Earshot/update.log"
+  mkdir -p "${log%/*}"
+  mv -f "$(mktemp "$log.XXXXXXXX")" "$log"
+fi
+status() {
+  printf '%s\n' "$1" > "$base/state.tmp"
+  mv "$base/state.tmp" "$base/state"
+  if [[ -n "$log" ]]; then echo "Update: $1" >> "$log"; fi
+}
+# Only install commands go through this pipe. Keep authentication and fetch
+# output out of the log, and filter credential-like diagnostics before writing.
+logged() {
+  "$@" 2>&1 | LC_ALL=C awk '
+    tolower($0) ~ /authorization|cookie|bearer|password|credential|secret|token|api[_-]?key|gh[pousr]_|github_pat_|:\/\/[^[:space:]]*[@?]/ { print "[redacted]"; next }
+    { print }
+  ' >> "$log"
+}
 fail() { status "$1"; exit 1; }
 work=$(mktemp -d "$base/work.XXXXXXXX")
 cleanup() {
@@ -90,23 +108,41 @@ available=$(df -Pk "$base" | awk 'END{print $4}')
 (( available >= 3*1024*1024 )) || fail space
 status building
 mkdir "$work/source"
-git_repo archive "$rev" | tar -xf - -C "$work/source"
+archive() { git_repo archive "$rev" | tar -xf - -C "$work/source"; }
+logged archive || fail failed
 (cd "$work/source" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
-  GIT_ASKPASS= SSH_ASKPASS= /bin/bash scripts/build.sh --update-build) >/dev/null 2>&1 || fail failed
+  GIT_ASKPASS= SSH_ASKPASS= logged /bin/bash scripts/build.sh --update-build) || fail failed
 status verifying
 new="$work/source/build/Earshot.app"
-[[ "$(plutil -extract CFBundleVersion raw "$new/Contents/Info.plist")" == "$number" &&
-   "$(plutil -extract CFBundleIdentifier raw "$new/Contents/Info.plist")" == "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" ]] || fail failed
-codesign --verify --strict "$new"
-codesign -d --extract-certificates "$work/old-" "$app" 2>/dev/null
-codesign -d --extract-certificates "$work/new-" "$new" 2>/dev/null
-cmp -s "$work/old-0" "$work/new-0" || fail signature
+identifier=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") || fail failed
+if [[ -z "$identifier" || ! -x "$new/Contents/MacOS/Earshot" || ! -x "$app/Contents/MacOS/Earshot" ||
+      ! -r "$app/Contents/Resources/deploy.sh" ||
+      "$(plutil -extract CFBundleVersion raw "$new/Contents/Info.plist")" != "$number" ||
+      "$(plutil -extract CFBundleIdentifier raw "$new/Contents/Info.plist")" != "$identifier" ]]; then
+  echo "Incomplete app or unexpected build number or bundle identifier." >> "$log"
+  fail failed
+fi
+logged codesign --verify --strict --verbose=2 "$new" || fail failed
+# Without the equals sign codesign treats the prefix as another app path.
+logged codesign -d --extract-certificates="$work/old-" "$app" || fail signature
+logged codesign -d --extract-certificates="$work/new-" "$new" || fail signature
+if [[ ! -s "$work/old-0" || ! -s "$work/new-0" ]] || ! cmp -s "$work/old-0" "$work/new-0"; then
+  echo "Signing certificates are missing or do not match." >> "$log"
+  fail signature
+fi
 
 # The recorder rechecks its whole queue on its main loop, then exits cleanly.
 # A call that began during compilation also blocks deployment after a manual quit.
 status ready
-until "$app/Contents/MacOS/Earshot" --update-idle; do sleep 2; done
+until logged "$app/Contents/MacOS/Earshot" --update-idle; do
+  result=$?
+  if (( result != 1 )); then
+    echo "Idle check failed with exit code $result." >> "$log"
+    fail failed
+  fi
+  sleep 2
+done
 status installing
-/bin/bash "$app/Contents/Resources/deploy.sh" "$new" --update "$app" || fail failed
+logged /bin/bash "$app/Contents/Resources/deploy.sh" "$new" --update "$app" || fail failed
 rm -f "$base/offer"
 status updated

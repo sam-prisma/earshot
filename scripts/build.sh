@@ -23,7 +23,7 @@ cp scripts/update.sh scripts/deploy.sh "$APP/Contents/Resources/"
 if [[ "${1:-}" != --update-build ]]; then
   security find-certificate -c "Earshot Local Signing" >/dev/null 2>&1 || scripts/setup-signing.sh
 fi
-if ! codesign --force --sign "Earshot Local Signing" --identifier com.samgray.earshot "$APP" 2>/dev/null; then
+if ! codesign --force --sign "Earshot Local Signing" --identifier com.samgray.earshot "$APP"; then
   [[ "${1:-}" != --update-build ]] || exit 1
   echo "warning: signing with \"Earshot Local Signing\" failed, using ad-hoc signing (macOS will ask for permissions again after each rebuild)" >&2
   codesign --force --sign - --identifier com.samgray.earshot "$APP"

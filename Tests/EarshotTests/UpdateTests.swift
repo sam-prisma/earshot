@@ -43,3 +43,14 @@ import Testing
     fixture.waitUntilExit()
     #expect(fixture.terminationStatus == 0)
 }
+
+@Test func signedUpdateInstall() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+    let fixture = Process()
+    fixture.executableURL = URL(fileURLWithPath: "/bin/bash")
+    fixture.arguments = [root.appendingPathComponent("scripts/test-signed-update.sh").path]
+    try fixture.run()
+    fixture.waitUntilExit()
+    #expect(fixture.terminationStatus == 0)
+}

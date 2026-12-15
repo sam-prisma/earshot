@@ -124,7 +124,8 @@ final class Updates: ObservableObject {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let spec: [String: Any] = [
                 "Label": job, "ProgramArguments": ["/bin/bash", script.path] + args,
-                "RunAtLoad": true, "LaunchOnlyOnce": true, "ProcessType": "Background"
+                "RunAtLoad": true, "LaunchOnlyOnce": true,
+                "ProcessType": args.first == "install" ? "Standard" : "Background"
             ]
             try PropertyListSerialization.data(fromPropertyList: spec, format: .xml, options: 0)
                 .write(to: plist, options: .atomic)
