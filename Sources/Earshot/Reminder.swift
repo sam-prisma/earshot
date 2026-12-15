@@ -67,7 +67,7 @@ enum ReminderAgent {
                 Notify.clearReminder()
                 return
             }
-            guard let path = Bundle.main.executablePath, let id = Bundle.main.bundleIdentifier else { return }
+            guard let path = LoginAgent.launchBundle.executablePath, let id = Bundle.main.bundleIdentifier else { return }
             let data = try PropertyListSerialization.data(fromPropertyList: [
                 "Label": label, "ProgramArguments": [path, argument], "AssociatedBundleIdentifiers": [id],
                 "KeepAlive": true, "ProcessType": "Background", "LimitLoadToSessionType": "Aqua",
@@ -83,8 +83,36 @@ enum ReminderAgent {
     }
 
     static var recorder: NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-            .first { $0.processIdentifier != getpid() && $0.activationPolicy == .regular && !$0.isTerminated }
+        ProcessRole.recorder.otherApplication
+    }
+
+    /// A reopen can reach the helper before LaunchServices has finished
+    /// activating it. Yield after the event, once the recorder can accept focus.
+    static func reopen() {
+        let target = recorder
+        if target == nil { openRecorder() }
+        forwardReopen(to: target, until: ProcessInfo.processInfo.systemUptime + 10)
+    }
+
+    private static func forwardReopen(to target: NSRunningApplication?, until deadline: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            restoreAccessoryPolicy()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return }
+            let app = recorder
+            if let target, target != app || target.isTerminated { return }
+            guard let app else {
+                forwardReopen(to: nil, until: deadline)
+                return
+            }
+            NSApp.yieldActivation(to: app)
+            SettingsReopen(defaults: Settings.d).send(to: app.processIdentifier, from: getpid())
+            DistributedNotificationCenter.default().postNotificationName(SettingsReopen.wake, object: nil,
+                                                                          userInfo: nil, deliverImmediately: true)
+        }
+    }
+
+    static func restoreAccessoryPolicy() {
+        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
     }
 
     /// Only in response to the person opening Earshot or choosing a notification action.
@@ -93,7 +121,7 @@ enum ReminderAgent {
         if LoginAgent.enabled, LoginAgent.launchctl(["kickstart", "\(LoginAgent.domain)/\(LoginAgent.label)"]) == 0 { return }
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
+        NSWorkspace.shared.openApplication(at: LoginAgent.launchBundle.bundleURL, configuration: config)
     }
 
     /// Never runs onboarding, opens a track, reads window titles or asks for any permission.
@@ -105,6 +133,7 @@ enum ReminderAgent {
         var gate = ReminderGate(notified: Settings.d.bool(forKey: "reminderSent"))
         var visible = gate.notified
         let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+            restoreAccessoryPolicy()   // also catch a late promotion by LaunchServices
             guard Settings.reminders else { return }
             let app = recorder
             let auto = Settings.autoRecord

@@ -60,3 +60,35 @@ import Testing
     #expect(recorder.take(for: 303, now: now) == nil)
     print("PASS reopen: running, starting, one-shot, replacement PID and expired request")
 }
+
+private func roleDirectory(_ pid: pid_t) -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("RoleTests-\(pid)")
+}
+
+@Test func processRoles() async throws {
+    let dir = roleDirectory(getpid())
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let helper = ProcessRole(.reminder, in: dir)
+    let recorder = ProcessRole(.recorder, in: dir)
+    defer { withExtendedLifetime((helper, recorder)) {} }
+    #expect(try helper.claim())
+
+    // The parent only holds the helper role. Even a foreground helper cannot
+    // prevent the child from claiming the recorder role.
+    await #expect(processExitsWith: .success) {
+        let dir = roleDirectory(getppid())
+        let helper = ProcessRole(.reminder, in: dir)
+        let recorder = ProcessRole(.recorder, in: dir)
+        guard helper.otherPID == getppid(), recorder.otherPID == nil, try recorder.claim() else { exit(1) }
+        withExtendedLifetime(recorder) { _exit(0) }
+    }
+    // Abrupt exit left the file, but the kernel must have released its lock.
+    #expect(recorder.otherPID == nil)
+    #expect(try recorder.claim())
+    await #expect(processExitsWith: .success) {
+        let recorder = ProcessRole(.recorder, in: roleDirectory(getppid()))
+        guard recorder.otherPID == getppid(), try !recorder.claim() else { exit(1) }
+    }
+    print("PASS independent helper, recorder exit and restart, duplicate recorder refused")
+}

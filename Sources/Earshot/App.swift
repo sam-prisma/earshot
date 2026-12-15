@@ -5,15 +5,32 @@ import ServiceManagement
 @main
 enum EarshotMain {
     static func main() {
+        let observer = ReminderAgent.isObserver
+        if !isUtility {
+            let role = observer ? ProcessRole.reminder : ProcessRole.recorder
+            do {
+                guard try role.claim(wait: LoginAgent.launchedByAgent ? 5 : 0.5) else {
+                    Log.info(observer ? "another reminder is running, quitting" : "another Earshot is running, quitting")
+                    Log.flush()
+                    exit(0)
+                }
+            } catch {
+                Log.info("cannot claim process role: \(error)")
+                Log.flush()
+                exit(1)
+            }
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        let background = ReminderAgent.isObserver || ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice", "--transcribe"].contains { CommandLine.arguments.contains($0) }
-        app.setActivationPolicy(background ? .accessory : .regular)   // Dock icon for the real app, none for test helpers
-        app.mainMenu = mainMenu()
-        if !background || ReminderAgent.isObserver { Notify.shared.installDelegate() }
+        app.setActivationPolicy(observer || isUtility ? .accessory : .regular)
+        if !observer { app.mainMenu = mainMenu() }
+        if !isUtility { Notify.shared.installDelegate() }
         app.run()
     }
+
+    static let isUtility = ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice", "--transcribe"]
+        .contains { CommandLine.arguments.contains($0) }
 
     /// Minimal app menu so the menu bar reads "Earshot" when the app is active.
     static func mainMenu() -> NSMenu {
@@ -43,10 +60,34 @@ enum LoginAgent {
     static var loaded: Bool { launchctl(["print", "\(domain)/\(label)"]) == 0 }
     static var enabled: Bool { FileManager.default.fileExists(atPath: plistURL.path) && loaded }
 
+    /// Opening a spare build must not redirect login or reminders to a disposable
+    /// copy. Preserve a relocated installation until its executable disappears.
+    static func preferredBundle(current: Bundle, installed: [URL], registration: Data?) -> Bundle {
+        func valid(_ url: URL) -> Bundle? {
+            guard let app = Bundle(url: url), app.bundleIdentifier == current.bundleIdentifier,
+                  let path = app.executablePath, FileManager.default.isExecutableFile(atPath: path) else { return nil }
+            return app
+        }
+        for url in installed { if let app = valid(url) { return app } }
+        if let registration,
+           let plist = try? PropertyListSerialization.propertyList(from: registration, format: nil) as? [String: Any],
+           let path = (plist["ProgramArguments"] as? [String])?.first {
+            let url = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            if let app = valid(url), app.executablePath == path { return app }
+        }
+        return current
+    }
+
+    static var launchBundle: Bundle {
+        let system = URL(fileURLWithPath: "/Applications/Earshot.app")
+        let user = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Earshot.app")
+        return preferredBundle(current: .main, installed: [system, user], registration: try? Data(contentsOf: plistURL))
+    }
+
     static var desiredPlist: Data {
         let dict: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [Bundle.main.executablePath ?? ""],
+            "ProgramArguments": [launchBundle.executablePath ?? ""],
             "AssociatedBundleIdentifiers": [Bundle.main.bundleIdentifier ?? "com.samgray.earshot"],
             "RunAtLoad": true,
             "KeepAlive": ["SuccessfulExit": false],
@@ -86,7 +127,7 @@ enum LoginAgent {
         // If launchd won't run it, keep the plain login item so Earshot still starts at login.
         let main = SMAppService.mainApp
         if enabled, main.status == .enabled { try? main.unregister() }
-        if !enabled, main.status != .enabled { try? main.register() }
+        if !enabled, launchBundle.bundleURL == Bundle.main.bundleURL, main.status != .enabled { try? main.register() }
     }
 
     static func set(_ on: Bool) {
@@ -118,7 +159,7 @@ enum LoginAgent {
     static func relaunch(after line: String) {
         let sh = Process()
         sh.executableURL = URL(fileURLWithPath: "/bin/sh")
-        sh.arguments = ["-c", line, Bundle.main.bundlePath]
+        sh.arguments = ["-c", line, launchBundle.bundlePath]
         try? sh.run()
     }
 
@@ -226,19 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + secs) { mic.stop(); NSApp.terminate(nil) }
             return
         }
-        // The reminder can start at the same login and briefly look regular while AppKit
-        // switches it to accessory mode. Recheck its role, not just whether its PID is alive.
-        if ReminderAgent.recorder != nil {
-            let deadline = Date().addingTimeInterval(LoginAgent.launchedByAgent ? 5 : 0.5)
-            while Date() < deadline, ReminderAgent.recorder != nil {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-            }
-            if ReminderAgent.recorder != nil {
-                Log.info("another Earshot is running, quitting")
-                Log.flush()
-                exit(0)
-            }
-        }
+        guard !EarshotMain.isUtility else { exit(1) }   // malformed utility arguments must not start a recorder
         if LoginAgent.launchedByAgent {
             Settings.d.removeObject(forKey: "lastHandoff")   // the hand-off worked; allow the next one
         } else if Settings.launchAtLogin, LoginAgent.needsRepair {
@@ -308,17 +337,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if ReminderAgent.isObserver { ReminderAgent.restoreAccessoryPolicy() }
+    }
+
     /// LaunchServices can send a Dock, Finder or Spotlight reopen to either copy.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if ReminderAgent.isObserver {
-            guard let recorder = ReminderAgent.recorder else { ReminderAgent.openRecorder(); return false }
-            sender.yieldActivation(to: recorder)
-            SettingsReopen(defaults: Settings.d).send(to: recorder.processIdentifier, from: getpid())
-            DistributedNotificationCenter.default().postNotificationName(SettingsReopen.wake, object: nil,
-                                                                          userInfo: nil, deliverImmediately: true)
+            ReminderAgent.reopen()
         } else if let controller {
             controller.showSettings()
-        } else if sender.activationPolicy() == .regular {
+        } else if !EarshotMain.isUtility {
             SettingsReopen(defaults: Settings.d).send(to: getpid(), from: getpid())
         }
         return false
@@ -423,8 +452,7 @@ final class AppController: NSObject, NSMenuDelegate {
 
     func checkReopen() {
         guard let sender = SettingsReopen(defaults: Settings.d).take(for: getpid()) else { return }
-        if sender != getpid(), let helper = NSRunningApplication(processIdentifier: sender),
-           helper.bundleIdentifier == Bundle.main.bundleIdentifier, helper.activationPolicy == .accessory {
+        if sender != getpid(), let helper = ProcessRole.reminder.otherApplication, helper.processIdentifier == sender {
             NSRunningApplication.current.activate(from: helper)
         }
         showSettings()

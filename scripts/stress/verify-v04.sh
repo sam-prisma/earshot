@@ -3,7 +3,8 @@
 # Writes into ~/Documents/Earshot: snapshot it first and move test folders to the Trash after.
 # Mutes system output only while a speech clip plays (nothing is heard).
 set -u
-APP=~/Applications/Earshot.app
+APP=/Applications/Earshot.app
+[[ -d "$APP" ]] || APP="$HOME/Applications/Earshot.app"
 LOG=~/Library/Logs/Earshot/earshot.log
 D=com.samgray.earshot
 AGENT="gui/$(id -u)/com.samgray.earshot.keepalive"
@@ -11,7 +12,7 @@ TMP=$(mktemp -d)
 WAS_MUTED=$(osascript -e 'output muted of (get volume settings)')
 mark() { echo "=== $(date +%T) $*" | tee -a "$LOG"; }
 # The main copy has no arguments (under launchd its command line is "Contents/MacOS/Earshot"); helpers do.
-main_pid() { for p in $(pgrep -x Earshot); do ps -o args= -p "$p" | grep -q -- "--" || { echo "$p"; return; }; done; }
+main_pid() { for p in $(pgrep -x Earshot); do case "$(ps -ww -o args= -p "$p")" in */Earshot|*/Earshot\ --no-handoff) echo "$p"; return ;; esac; done; }
 cleanup() {
   osascript -e "set volume output muted $WAS_MUTED"
   for k in extraCallApps maintenanceSeconds retryBackoffSeconds; do defaults delete $D $k 2>/dev/null; done

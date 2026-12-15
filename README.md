@@ -64,7 +64,7 @@ Do this between calls. Earshot starts with **Auto-Record and notes on**, using C
 cd ~ && git clone https://github.com/graymade/earshot.git && cd earshot && scripts/install.sh
 ```
 
-The first build downloads software and can take several minutes. It creates a local signing certificate in your login keychain so permissions can survive updates. Earshot opens from `~/Applications` and starts at login. Look for the wave icon in the menu bar.
+The first build downloads software and can take several minutes. It creates a local signing certificate in your login keychain so permissions can survive updates. Earshot opens from **Applications** and starts at login. If your Mac doesn’t let you install there, the installer tells you and uses the Applications folder in your home folder. Look for the wave icon in the menu bar.
 
 ### 5. Set up your first call
 
@@ -105,7 +105,7 @@ To uninstall, open **Settings > General**. Turn off **Remind me when recording i
 
 In Finder, press **Command + Shift + G** to go to each location. The `~` means your home folder.
 
-1. Move `~/Applications/Earshot.app` and the downloaded `~/earshot` folder to Trash. If a switch failed, check `~/Library/LaunchAgents` for files ending in `.earshot.reminder.plist` or `.earshot.keepalive.plist`. Move those files to Trash and sign out of the Mac and back in.
+1. Move Earshot from **Applications** (or the Applications folder in your home folder) and the downloaded `~/earshot` folder to Trash. If a switch failed, check `~/Library/LaunchAgents` for files ending in `.earshot.reminder.plist` or `.earshot.keepalive.plist`. Move those files to Trash and sign out of the Mac and back in.
 2. To remove settings and diagnostics, move the file ending in `.earshot.plist` in `~/Library/Preferences`, plus `~/Library/Logs/Earshot` and `~/Library/Caches/Earshot`, to Trash. Remove `~/Library/Application Support/FluidAudio` only if no other app uses it. In Keychain Access, remove **Earshot notes API** entries and the **Earshot Local Signing** certificate and associated private key if no longer needed.
 3. **Keep `~/Documents/Earshot` unless you want to remove your calls and notes too.** Back it up before removing it. Removing local files leaves online Docs in Claude. Manage those separately in claude.ai.
 

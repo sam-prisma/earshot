@@ -1,10 +1,11 @@
 #!/bin/bash
 # Live lifecycle stress tests. Writes into ~/Documents/Earshot: snapshot it first, Trash test folders after. Earshot's own helper (--holdmic) plays the call app.
-APP=~/Applications/Earshot.app
+APP=/Applications/Earshot.app
+[[ -d "$APP" ]] || APP="$HOME/Applications/Earshot.app"
 LOG=~/Library/Logs/Earshot/earshot.log
 D=com.samgray.earshot
 mark() { echo "=== $(date +%T) $*" | tee -a "$LOG"; }
-main_pid() { for p in $(pgrep -x Earshot); do ps -o args= -p "$p" | grep -q -- "--" || { echo "$p"; return; }; done; }
+main_pid() { for p in $(pgrep -x Earshot); do case "$(ps -ww -o args= -p "$p")" in */Earshot|*/Earshot\ --no-handoff) echo "$p"; return ;; esac; done; }
 helper() { open -g -n "$APP" --args --holdmic "$1"; }
 wait_helper_gone() { while pgrep -f "Earshot --holdmic" >/dev/null; do sleep 1; done; }
 

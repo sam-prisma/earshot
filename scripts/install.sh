@@ -18,7 +18,7 @@ echo "Building Earshot (the first build downloads dependencies and takes a few m
 scripts/build.sh --install
 cat <<MSG
 
-Earshot is installed in ~/Applications and running (look for its icon in the menu bar).
+Earshot is installed and running (look for its icon in the menu bar).
 
 Next:
 1. Allow what macOS asks for: Microphone, System Audio Recording, Speech Recognition, Automation (browser tab
