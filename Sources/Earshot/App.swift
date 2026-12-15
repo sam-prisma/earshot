@@ -223,15 +223,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + secs) { mic.stop(); NSApp.terminate(nil) }
             return
         }
-        // Test helpers (--holdmic, --selftest) run as accessory apps and don't count as another Earshot.
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-            .filter { $0.processIdentifier != getpid() && $0.activationPolicy == .regular }
-            .map(\.processIdentifier)
-        if !others.isEmpty {
-            // The agent's copy may start while a Dock-opened copy is still handing off; give it a moment to exit.
-            let deadline = Date().addingTimeInterval(LoginAgent.launchedByAgent ? 5 : 0)
-            while Date() < deadline, others.contains(where: { kill($0, 0) == 0 }) { Thread.sleep(forTimeInterval: 0.2) }
-            if others.contains(where: { kill($0, 0) == 0 }) {
+        // The reminder can start at the same login and briefly look regular while AppKit
+        // switches it to accessory mode. Recheck its role, not just whether its PID is alive.
+        if ReminderAgent.recorder != nil {
+            let deadline = Date().addingTimeInterval(LoginAgent.launchedByAgent ? 5 : 0.5)
+            while Date() < deadline, ReminderAgent.recorder != nil {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            }
+            if ReminderAgent.recorder != nil {
                 Log.info("another Earshot is running, quitting")
                 Log.flush()
                 exit(0)
@@ -580,7 +579,8 @@ final class AppController: NSObject, NSMenuDelegate {
                 let copy = item("Copy Notes Link: \(label)", #selector(copyNotesLink(_:)))
                 copy.representedObject = link
                 docs.addItem(copy)
-            } else if let meta = SessionMeta.load(Paths.audio.appendingPathComponent(r.id)), meta.notes == "done",
+            } else if !r.id.isEmpty, let meta = SessionMeta.load(Paths.audio.appendingPathComponent(r.id)), meta.notes == "done",
+                      FileManager.default.fileExists(atPath: Paths.audio.appendingPathComponent(r.id).appendingPathComponent("notes.json").path),
                       meta.notesDoc != "done", meta.notesDoc != "mismatch", meta.notesDoc != "unavailable" {
                 let make = item("Make Claude Doc: \(label)", #selector(makeDoc(_:)))
                 make.representedObject = r.id

@@ -36,6 +36,7 @@ import Testing
         ([Segment(start: 0, end: 1, text: "Transcript sentinel", speaker: speaker)], [])
     }, generate: { _, _, _ in
         generated += 1
+        if generated == 5 { try await Task.sleep(for: .milliseconds(100)) }
         return MeetingNotes(title: "Picnic", summary: "Lunch at noon", speakers: [], participants: [],
                             topics: [], next_steps: [], decisions: [], open_questions: [],
                             for_you: .init(todos: [.init(task: "Private task", due: "", timestamp: "")], waiting_on: []))
@@ -72,9 +73,15 @@ import Testing
     #expect(published.isEmpty)
     print("PASS legacy notesDoc=true: new call, old failure, retry, recovery, maintenance, Redo Notes produced 0 Docs")
 
+    // A notification can be clicked while this same call is back in the queue for notes.
+    meta.save(folder)
+    let rewrite = await pipeline.enqueue(folder)
     async let click: Void = pipeline.requestDoc(id: id)
     async let duplicate: Void = pipeline.requestDoc(id: id)
     _ = await (click, duplicate)
+    await rewrite.value
+    #expect(published.count == 1)
+    print("PASS Doc click queued behind a notes rewrite")
     await pipeline.requestDoc(id: id)
     await pipeline.redoNotes(folder: folder)
     #expect(published.count == 1)

@@ -7,20 +7,20 @@ final class Notify: NSObject, UNUserNotificationCenterDelegate {
 
     func installDelegate() {
         UNUserNotificationCenter.current().delegate = self
-    }
-
-    func setUp() {
         let c = UNUserNotificationCenter.current()
         let copy = UNNotificationAction(identifier: "copyLink", title: "Copy Notes Link", options: [])
         let open = UNNotificationAction(identifier: "openDoc", title: "Open Notes Doc", options: [.foreground])
-        let make = UNNotificationAction(identifier: "makeDoc", title: "Make Claude Doc", options: [])
-        let enable = UNNotificationAction(identifier: "enableRecording", title: "Turn On Auto-Record", options: [])
+        let make = UNNotificationAction(identifier: "makeDoc", title: "Make Claude Doc", options: [.authenticationRequired])
+        let enable = UNNotificationAction(identifier: "enableRecording", title: "Turn On Auto-Record", options: [.authenticationRequired])
         c.setNotificationCategories([
             UNNotificationCategory(identifier: "notesReady", actions: [make], intentIdentifiers: []),
             UNNotificationCategory(identifier: "withDoc", actions: [copy, open], intentIdentifiers: []),
             UNNotificationCategory(identifier: "recordingOff", actions: [enable], intentIdentifiers: []),
         ])
-        c.requestAuthorization(options: [.alert, .sound]) { ok, err in
+    }
+
+    func setUp() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { ok, err in
             Log.info("notifications: \(ok ? "allowed" : "not allowed")\(err.map { " (\($0.localizedDescription))" } ?? "")")
         }
     }

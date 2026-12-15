@@ -10,9 +10,9 @@ actor Pipeline {
     static let maxAttempts = 3
 
     typealias Transcribe = (URL, String) async throws -> (segments: [Segment], words: [Transcriber.Word])
-    private let transcribe: Transcribe
     typealias Generate = (URL, [String: Int]?, [String: String]?) async throws -> MeetingNotes
     typealias Publish = (String, String, String) async throws -> NotesDoc.Published
+    private let transcribe: Transcribe
     private let generate: Generate
     private let publish: Publish
 
@@ -24,7 +24,17 @@ actor Pipeline {
     }
 
     private var tail: Task<Void, Never>?
-    private var queued = Set<String>()
+    // Keep duplicate clicks together, but allow a Doc to wait behind a pending notes rewrite.
+    private struct Work: Hashable {
+        let path: String
+        let makeDoc: Bool
+    }
+    private var queued = Set<Work>()
+
+    private func busy(_ folder: URL) -> Bool {
+        let path = folder.standardizedFileURL.path
+        return queued.contains { $0.path == path }
+    }
 
     /// Adds a recording to the queue. Await the returned task to know when it is finished.
     @discardableResult
@@ -33,19 +43,18 @@ actor Pipeline {
     }
 
     private func schedule(_ folder: URL, makeDoc: Bool) -> Task<Void, Never> {
-        if !queued.insert(folder.standardizedFileURL.path).inserted, let tail { return tail }
+        let work = Work(path: folder.standardizedFileURL.path, makeDoc: makeDoc)
+        if !queued.insert(work).inserted, let tail { return tail }
         let prev = tail
         let task = Task {
             await prev?.value
             if makeDoc { await self.writeDoc(folder: folder) }
             else { await self.process(folder: folder) }
-            self.finished(folder)
+            self.queued.remove(work)
         }
         tail = task
         return task
     }
-
-    private func finished(_ folder: URL) { queued.remove(folder.standardizedFileURL.path) }
 
     /// Folders left unfinished by a crash, a quit mid-call or a failed transcription.
     /// Called before the detection loop starts, so a live recording can never be in this list.
@@ -206,6 +215,7 @@ actor Pipeline {
             }
             meta.save(folder)
             notify(meta, link: link)
+            return
         } catch {
             meta.notes = "failed"
             Log.info("notes failed for \(name) (attempt \(meta.notesAttempts!)): \(error.localizedDescription)")
@@ -226,9 +236,15 @@ actor Pipeline {
 
     private func writeDoc(folder: URL) async {
         guard var meta = SessionMeta.load(folder), meta.status == "done", meta.notes == "done",
-              let name = meta.transcript else { return }
+              let name = meta.transcript else {
+            if Paths.scratch == nil { Notify.shared.notesUnavailable() }
+            return
+        }
         let url = Paths.transcripts.appendingPathComponent(name)
-        guard let md = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard let md = try? String(contentsOf: url, encoding: .utf8) else {
+            notify(meta, error: "Earshot couldn’t read the transcript file.")
+            return
+        }
         if let link = NotesDoc.link(in: md) {
             notify(meta, link: link)
             return
@@ -260,7 +276,7 @@ actor Pipeline {
 
     /// Menu: write the notes again for one call.
     func redoNotes(folder: URL) async {
-        if queued.contains(folder.standardizedFileURL.path) { await tail?.value }
+        while busy(folder) { await tail?.value }
         guard var meta = SessionMeta.load(folder), meta.status == "done" else { return }
         meta.notesAttempts = 0
         meta.notes = nil
@@ -356,7 +372,7 @@ actor Pipeline {
     func maintenance(live: URL?) {
         let livePath = live?.standardizedFileURL.path
         for dir in Self.orphans() where dir.standardizedFileURL.path != livePath {
-            if queued.contains(dir.standardizedFileURL.path) { continue }
+            if busy(dir) { continue }
             guard let meta = SessionMeta.load(dir) else { continue }
             // "recording" folders belong to launch recovery: a call may have started since `live` was read.
             if meta.status == "recording" { continue }
@@ -378,7 +394,7 @@ actor Pipeline {
         let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
         let dirs = (try? FileManager.default.contentsOfDirectory(at: Paths.audio, includingPropertiesForKeys: nil)) ?? []
         for dir in dirs {
-            guard let meta = SessionMeta.load(dir), meta.status == "done", meta.started < cutoff, !queued.contains(dir.standardizedFileURL.path) else { continue }
+            guard let meta = SessionMeta.load(dir), meta.status == "done", meta.started < cutoff, !busy(dir) else { continue }
             try? FileManager.default.trashItem(at: dir, resultingItemURL: nil)
             Log.info("audio older than \(days) days moved to Trash: \(meta.id)")
         }

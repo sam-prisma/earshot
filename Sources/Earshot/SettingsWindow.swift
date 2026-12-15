@@ -331,7 +331,7 @@ struct NotesPane: View {
                     }
                     if !model.redoStatus.isEmpty { Text(model.redoStatus).font(.callout).foregroundStyle(.secondary) }
                 }
-                Note("Rewrites the summary and speaker names with the current model and your profile. The transcript itself stays the same.")
+                Note("Rewrites the notes and can correct speaker names and words in the transcript. Any existing Claude Doc stays unchanged.")
             }
         }
         .formStyle(.grouped)
@@ -341,7 +341,7 @@ struct NotesPane: View {
         switch current {
         case .claude: return "Uses the Claude Code app you're signed into, so notes come out of your Claude plan. Nothing else to set up."
         case .codex: return "Uses the Codex CLI you're signed into, so notes come out of your ChatGPT plan. Codex runs with every tool turned off."
-        case .api: return "Any OpenAI-compatible server: OpenAI, OpenRouter, or a model running on this Mac with Ollama or LM Studio, which keeps everything offline."
+        case .api: return "Any OpenAI-compatible server: OpenAI, OpenRouter, or a local model on this Mac with Ollama or LM Studio."
         }
     }
 

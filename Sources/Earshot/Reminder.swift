@@ -35,7 +35,8 @@ enum ReminderAgent {
         let loaded = LoginAgent.launchctl(["print", job]) == 0
         do {
             if !on {
-                Settings.d.removeObject(forKey: "reminderSent")
+                // Keep the latch across a quick off/on during the same call.
+                if loaded { Settings.d.set(Date(), forKey: "reminderDisabledAt") }
                 if loaded { LoginAgent.launchctl(["bootout", job]) }
                 if FileManager.default.fileExists(atPath: plist.path) { try FileManager.default.removeItem(at: plist) }
                 Notify.clearReminder()
@@ -58,7 +59,7 @@ enum ReminderAgent {
 
     static var recorder: NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-            .first { $0.activationPolicy == .regular && !$0.isTerminated }
+            .first { $0.processIdentifier != getpid() && $0.activationPolicy == .regular && !$0.isTerminated }
     }
 
     /// Only in response to the person opening Earshot or choosing a notification action.
@@ -72,6 +73,10 @@ enum ReminderAgent {
 
     /// Never runs onboarding, opens a track, reads window titles or asks for any permission.
     static func observe() {
+        if let disabled = Settings.d.object(forKey: "reminderDisabledAt") as? Date {
+            if Date().timeIntervalSince(disabled) >= Settings.endGraceSeconds { Settings.d.removeObject(forKey: "reminderSent") }
+            Settings.d.removeObject(forKey: "reminderDisabledAt")
+        }
         var gate = ReminderGate(notified: Settings.d.bool(forKey: "reminderSent"))
         var visible = gate.notified
         let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
