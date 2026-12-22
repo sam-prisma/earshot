@@ -13,14 +13,21 @@ actor Pipeline {
     typealias Generate = (URL, [String: Int]?, [String: String]?) async throws -> MeetingNotes
     typealias Publish = (String, String, String) async throws -> NotesDoc.Published
     private let transcribe: Transcribe
-    private let generate: Generate
+    private let generate: Generate?
     private let publish: Publish
+    private let arrive: @MainActor (NotesArrival) -> Void
+    private var fresh: [URL: WhenReady] = [:]
+    private let trash: (URL) throws -> Void
 
     init(transcribe: @escaping Transcribe = Transcriber.transcribeWithWords(url:speaker:),
-         generate: @escaping Generate = Notes.generate, publish: @escaping Publish = NotesDoc.publish) {
+         generate: Generate? = nil, publish: @escaping Publish = NotesDoc.publish,
+         arrive: @escaping @MainActor (NotesArrival) -> Void = { NotesArrival.enqueue($0) },
+         trash: @escaping (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) {
         self.transcribe = transcribe
         self.generate = generate
         self.publish = publish
+        self.arrive = arrive
+        self.trash = trash
     }
 
     private var tail: Task<Void, Never>?
@@ -41,6 +48,15 @@ actor Pipeline {
     @discardableResult
     func enqueue(_ folder: URL) -> Task<Void, Never> {
         schedule(folder, makeDoc: false)
+    }
+
+    func finish(_ folder: URL, choice: WhenReady, calendar: CalendarNames.Query? = nil) -> Task<Void, Never> {
+        if let calendar, var meta = SessionMeta.load(folder) {
+            CalendarNames.apply(calendar, to: &meta)
+            meta.save(folder)
+        }
+        if choice != .notify { fresh[folder] = choice }
+        return enqueue(folder)
     }
 
     private func schedule(_ folder: URL, makeDoc: Bool) -> Task<Void, Never> {
@@ -65,7 +81,7 @@ actor Pipeline {
             guard let m = SessionMeta.load(dir) else { return false }
             return m.status == "recording" || m.status == "recorded"
                 || (m.status == "failed" && (m.attempts ?? 0) < maxAttempts)
-                || (m.status == "done" && Settings.notesEnabled && m.notes != "done" && m.notes != "off"
+                || (m.status == "done" && m.allowsNotes && m.notes != "done" && m.notes != "off"
                     && (m.notesAttempts ?? 0) < maxAttempts)
         }
     }
@@ -94,14 +110,14 @@ actor Pipeline {
             do {
                 if let cleaned = try await cleanMic(folder, me: meWords, them: themWords, speaker: ownerName) { (me, meWords) = cleaned }
             } catch {
-                Log.info("echo removal failed, keeping the original mic: \(error.localizedDescription)")
+                Log.info("echo removal failed, keeping the original mic: code \((error as NSError).code)")
                 try? FileManager.default.removeItem(at: folder.appendingPathComponent("me-clean.caf"))
             }
         } catch {
             // Keep the audio and retry on a later launch; never save an empty transcript for a failure.
             meta.status = "failed"
             meta.save(folder)
-            Log.info("transcription failed \(meta.id) (audio kept, will retry): \(error)")
+            Log.info("transcription failed \(meta.id) (audio kept, will retry): code \((error as NSError).code)")
             return
         }
         // Split the call track by voice into Speaker 1, 2, 3... Never fatal: on failure it stays "Them".
@@ -121,7 +137,7 @@ actor Pipeline {
                     Log.info("speakers: \(ids.count) voices on the call track (\(r.turns.count) turns, \(Int(Date().timeIntervalSince(d0)))s)")
                 }
             } catch {
-                Log.info("speaker separation failed, keeping one Them track: \(error.localizedDescription)")
+                Log.info("speaker separation failed, keeping one Them track: code \((error as NSError).code)")
             }
         }
         // Split your mic too, so people in the room with you get their own Speaker labels. The mic is silenced
@@ -144,20 +160,27 @@ actor Pipeline {
                     Log.info("mic: saved voice not recognised, keeping your mic as one voice [\(scores)]")
                 }
             } catch {
-                Log.info("mic voice separation failed, keeping your mic as one voice: \(error.localizedDescription)")
+                Log.info("mic voice separation failed, keeping your mic as one voice: code \((error as NSError).code)")
             }
         }
 
+        for i in me.indices { me[i].source = "me" }
+        for i in them.indices { them[i].source = "them" }
         let merged = TranscriptBuilder.renumber(TranscriptBuilder.merge(me: me, them: them))
         let words = merged.reduce(0) { $0 + $1.text.split(separator: " ").count }
 
-        // An auto-recording with no words at all (a mic held with nobody talking) is not a call worth keeping.
-        // Capped at 10 minutes: a long call with zero words more likely means capture broke, so keep that audio.
+        // Only unattended starts can be false triggers. Preserve long, wordless
+        // recordings in case a capture problem needs investigation.
         if meta.auto && ((words == 0 && duration < 600) || (duration < Settings.minSeconds && words < Settings.minWords)) {
+            fresh[folder] = nil
             meta.status = "discarded"
             meta.save(folder)
-            try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)
-            Log.info("discarded \(meta.id): \(words == 0 ? "no speech" : "too short") (\(Int(duration))s, \(words) words)")
+            do {
+                try trash(folder)
+                Log.info("discarded automatic recording \(meta.id) (\(Int(duration))s, \(words) words)")
+            } catch {
+                Log.info("could not move discarded recording \(meta.id) to Trash: code \((error as NSError).code)")
+            }
             return
         }
 
@@ -166,18 +189,22 @@ actor Pipeline {
             meta.transcript = name
             meta.status = "done"
             meta.save(folder)
-            Log.info("transcript ready \(name) words=\(words) took=\(Int(Date().timeIntervalSince(t0)))s")
+            Log.info("transcript ready words=\(words) took=\(Int(Date().timeIntervalSince(t0)))s")
         } catch {
             meta.status = "failed"
             meta.save(folder)
-            Log.info("transcript write failed \(meta.id) (will retry): \(error)")
+            Log.info("transcript write failed \(meta.id) (will retry): code \((error as NSError).code)")
             return
         }
         compress(folder, "me.caf", "me.m4a")
         compress(folder, "them.caf", "them.m4a")
         compress(folder, "me-clean.caf", "me-clean.m4a")
         await writeNotes(folder: folder, meta: &meta)
-        if meta.notes != "done" { notify(meta) }
+        if meta.notes != "done", let name = meta.transcript {
+            let url = Paths.transcripts.appendingPathComponent(name)
+            if let page = try? NotesPage.load(url) { try? page.save(url) }
+            notify(meta, error: meta.localNotesOnly == true ? LocalNotes.problem : nil)
+        }
         await MainActor.run { NotificationCenter.default.post(name: .earshotTranscriptsChanged, object: nil) }
     }
 
@@ -191,40 +218,64 @@ actor Pipeline {
     /// Notes for a finished transcript. Failures keep the transcript as is and retry on a later launch.
     private func writeNotes(folder: URL, meta: inout SessionMeta) async {
         guard let name = meta.transcript else { return }
-        guard Settings.notesEnabled else { return }
+        guard meta.allowsNotes else {
+            fresh[folder] = nil
+            if meta.notes != "done" { meta.notes = "off"; meta.save(folder) }
+            return
+        }
         let url = Paths.transcripts.appendingPathComponent(name)
         if let md = try? String(contentsOf: url, encoding: .utf8), md.contains(TranscriptBuilder.noSpeech) {
+            fresh[folder] = nil
             meta.notes = "off"   // nothing to summarize; don't send an empty transcript to Claude
             meta.save(folder)
             return
         }
+        let provider = NotesProvider.current
+        if meta.localNotesOnly == true, provider != .local { return }
+        if provider == .local {
+            meta.localNotesOnly = true
+            meta.save(folder)
+        }
         meta.notesAttempts = (meta.notesAttempts ?? 0) + 1
         do {
-            let notes = try await generate(url, meta.roster, meta.speakerNames)
-            meta.speakerNames = try Notes.apply(notes, to: url, meta: meta)
+            let destination = meta.notesDestination
+            let run: Generate = generate ?? { url, roster, names in
+                try await Notes.generate(transcript: url, roster: roster, previousNames: names, provider: provider, destination: destination)
+            }
+            let generated = try await run(url, meta.roster, meta.speakerNames)
+            let page = try Notes.apply(generated, to: url, meta: meta)
+            let notes = page.notes ?? generated
+            meta.speakerNames = page.names
             if meta.title == nil, !notes.title.isEmpty { meta.title = notes.title }
             meta.notes = "done"
-            Log.info("notes added to \(name)")
+            Log.info("notes added")
             let link = (try? String(contentsOf: url, encoding: .utf8)).flatMap(NotesDoc.link(in:))
             do {
                 try NotesDoc.saveNotes(notes, folder: folder)
                 if meta.notesDoc == "unavailable" { meta.notesDoc = nil }
             } catch {
                 // A previous notes.json could still exist after a failed Redo. Never publish that copy.
-                if link == nil, meta.notesDoc != "mismatch" { meta.notesDoc = "unavailable" }
-                Log.info("could not save notes for a Doc: \(error)")
+                if link == nil, meta.notesDoc == nil { meta.notesDoc = "unavailable" }
+                Log.info("could not save notes for a Doc: code \((error as NSError).code)")
             }
             meta.save(folder)
+            if let choice = fresh.removeValue(forKey: folder), choice == WhenReady.current {
+                if choice == .claude {
+                    await writeDoc(folder: folder, automatic: true)
+                    return
+                }
+                await arrive(NotesArrival(file: url))
+            }
             notify(meta, link: link)
             return
         } catch {
             meta.notes = "failed"
-            Log.info("notes failed for \(name) (attempt \(meta.notesAttempts!)): \(error.localizedDescription)")
+            Log.info("notes failed (attempt \(meta.notesAttempts!))")
         }
         meta.save(folder)
     }
 
-    /// Only a click can schedule a Doc. Old automatic failures carry no consent to retry.
+    /// Manual requests share the same serialized, one-page-per-call path.
     func requestDoc(id: String) async {
         guard !id.isEmpty, !id.contains("/"), id != ".", id != ".." else { return }
         let folder = Paths.audio.appendingPathComponent(id)
@@ -235,52 +286,96 @@ actor Pipeline {
         await schedule(folder, makeDoc: true).value
     }
 
-    private func writeDoc(folder: URL) async {
+    private func writeDoc(folder: URL, automatic: Bool = false) async {
         guard var meta = SessionMeta.load(folder), meta.status == "done", meta.notes == "done",
               let name = meta.transcript else {
             if Paths.scratch == nil { Notify.shared.notesUnavailable() }
             return
         }
         let url = Paths.transcripts.appendingPathComponent(name)
-        guard let md = try? String(contentsOf: url, encoding: .utf8) else {
-            notify(meta, error: "Earshot couldn’t read the transcript file.")
+        // A general preference to make pages never authorizes a FaceTime page.
+        if automatic, meta.app == "FaceTime" || meta.bundleID?.hasPrefix("com.apple.FaceTime") == true {
+            await arrive(NotesArrival(file: url, reason: "FaceTime calls can be personal, so Earshot didn’t make a Claude page."))
+            notify(meta)
             return
         }
-        if let link = NotesDoc.link(in: md) {
-            notify(meta, link: link)
-            return
+        var result = NotesArrival(file: url)
+        if let md = try? String(contentsOf: url, encoding: .utf8) {
+            if let link = NotesDoc.link(in: md) {
+                result.link = link
+            } else if meta.notesDoc == nil, let n = NotesDoc.loadNotes(folder: folder) {
+                // Reserve this call before crossing the process boundary. An interrupted
+                // request might already have made a page. Never repeat it on recovery.
+                meta.notesDoc = "pending"
+                meta.notesDocAttempts = (meta.notesDocAttempts ?? 0) + 1
+                meta.save(folder)
+                if SessionMeta.load(folder)?.notesDoc == "pending" {
+                    do {
+                        let doc = NotesDoc.markdown(n, meta: meta, owner: Profile.load().name, names: meta.speakerNames ?? [:])
+                        let page = try await publish(doc.title, doc.date, doc.markdown)
+                        guard NotesDoc.firstLink(in: page.url) == page.url else { throw NotesError("Invalid page link") }
+                        NotesDoc.stamp(page.url, transcript: url, id: meta.id)
+                        result.link = page.url
+                        meta.notesDoc = "done"
+                    } catch {
+                        meta.notesDoc = "unverified"
+                        if error is NotesDoc.Mismatch {
+                            result.reason = "The Claude page didn’t match your notes. Check Claude before sharing."
+                        } else if error is NotesDoc.ConnectorMissing || error.localizedDescription.contains("CLI not found") {
+                            result.reason = "Earshot couldn’t make a Claude page. Check that Claude Code is signed in and connected."
+                            meta.notesDoc = nil
+                        } else {
+                            result.reason = "Claude didn’t confirm a page. Check Claude for this call."
+                        }
+                        Log.info("Claude page could not be verified")
+                    }
+                    meta.save(folder)
+                } else { result.reason = "Earshot couldn’t save the page request on this Mac." }
+            } else { result.reason = "A page may already exist or the notes are unavailable. Check Claude for this call." }
+        } else { result.reason = "Earshot couldn’t read this call’s notes." }
+        notify(meta, link: result.link, error: result.reason)
+        if automatic { await arrive(result) }
+        await MainActor.run { NotificationCenter.default.post(name: .earshotTranscriptsChanged, object: nil) }
+    }
+
+    /// Serialize edits with Redo, Doc requests and other Action Items writes.
+    func edit(_ url: URL, revision: UUID?, change: SpeakerEdits?) async throws -> NotesPage {
+        while !queued.isEmpty { await tail?.value }
+        var page = try NotesPage.load(url)
+        guard Paths.isLeaf(page.meta.id), page.revision == revision, var record = page.speakers else {
+            throw NotesError("The notes changed. Reopen this call to see the latest version.")
         }
-        guard meta.notesDoc != "done", meta.notesDoc != "mismatch", meta.notesDoc != "unavailable",
-              let n = NotesDoc.loadNotes(folder: folder) else {
-            notify(meta, error: "A Claude Doc can’t be made from these saved notes. See the Earshot log.")
-            return
+        if let change {
+            guard change.moves.allSatisfy({ record.lines.indices.contains($0.key) && record.labels.contains($0.value) }),
+                  change.names.allSatisfy({ record.labels.contains($0.key) && !$0.value.isEmpty && Notes.clean($0.value, max: 40) == $0.value })
+            else { throw NotesError("Use a short, plain name for each speaker.") }
+            record.history.append(record.edits)
+            record.edits = change
+        } else if let previous = record.history.popLast() { record.edits = previous }
+        page.speakers = record
+        let folder = Paths.audio.appendingPathComponent(page.meta.id)
+        let current = SessionMeta.load(folder)
+        let original = try String(contentsOf: url, encoding: .utf8)
+        try Notes.persist(&page, to: url, original: original, applyFixes: false)
+        if var meta = current {
+            meta.speakerNames = page.names
+            if let n = page.notes {
+                do { try NotesDoc.saveNotes(n, folder: folder) }
+                catch { if meta.notesDoc == nil { meta.notesDoc = "unavailable" } }
+            }
+            meta.save(folder)
         }
-        meta.notesDocAttempts = (meta.notesDocAttempts ?? 0) + 1
-        do {
-            let doc = NotesDoc.markdown(n, meta: meta, owner: Profile.load().name, names: meta.speakerNames ?? [:])
-            let p = try await publish(doc.title, doc.date, doc.markdown)
-            NotesDoc.stamp(p.url, transcript: url, id: meta.id)
-            meta.notesDoc = "done"
-            notify(meta, link: p.url)
-            Log.info("notes doc for \(name): \(p.url)")
-        } catch let e as NotesDoc.Mismatch {
-            meta.notesDoc = "mismatch"   // terminal: never retried
-            notify(meta, error: "The Doc differs from your notes. Check the Earshot log for its link.")
-            Log.info("notes doc for \(name): \(e.localizedDescription)")
-        } catch {
-            meta.notesDoc = "failed"
-            notify(meta, error: "No verified link. Check Claude Code and Claude Docs before trying again.")
-            Log.info("notes doc failed for \(name) (attempt \(meta.notesDocAttempts!)): \(error.localizedDescription)")
-        }
-        meta.save(folder)
+        return page
     }
 
     /// Menu: write the notes again for one call.
     func redoNotes(folder: URL) async {
         while busy(folder) { await tail?.value }
         guard var meta = SessionMeta.load(folder), meta.status == "done" else { return }
+        fresh[folder] = nil
+        guard Settings.notesEnabled else { return }
+        meta.rememberNotesChoice()
         meta.notesAttempts = 0
-        meta.notes = nil
         meta.save(folder)
         await enqueue(folder).value
     }
@@ -364,7 +459,7 @@ actor Pipeline {
                 Log.info("compress length mismatch for \(caf), keeping CAF")
             }
         } catch {
-            Log.info("compress \(caf) failed, keeping CAF: \(error)")
+            Log.info("compress \(caf) failed, keeping CAF: code \((error as NSError).code)")
         }
     }
 
@@ -464,7 +559,7 @@ enum TranscriptBuilder {
     static func write(meta: SessionMeta, segments: [Segment], words: Int, duration: Double) throws -> String {
         Paths.ensure()
         let started = meta.started, ended = meta.ended ?? Date()
-        let title = meta.title ?? "\(meta.app) call"
+        let title = Notes.clean(meta.title ?? "\(meta.app) call", max: 180)
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd_HHmm"
@@ -500,14 +595,20 @@ enum TranscriptBuilder {
         \(meta.app) · \(human.string(from: started)) · \(time.string(from: started)) to \(time.string(from: ended)) (\(minutes) min)
 
         """
-        md += "\n\(Notes.startMarker)\n\(Settings.notesEnabled && !segments.isEmpty ? "_Notes are being written._\n" : "")\(Notes.endMarker)\n\n## Transcript\n"
+        md += "\n\(Notes.startMarker)\n\(meta.allowsNotes && !segments.isEmpty ? "_Notes are being written._\n" : "")\(Notes.endMarker)\n\n## Transcript\n"
         if segments.isEmpty {
             md += "\n\(noSpeech)\n"
         }
         for s in segments {
             md += "\n**\(s.speaker)** [\(Fmt.clock(s.start))]\n\(s.text)\n"
         }
-        try md.write(to: Paths.transcripts.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        let file = Paths.transcripts.appendingPathComponent(name)
+        try md.write(to: file, atomically: true, encoding: .utf8)
+        let owner = Profile.load().name
+        let lines = segments.map { SpeakerRecord.Line(label: $0.speaker, start: $0.start, end: $0.end,
+                                                      track: $0.source ?? ($0.speaker == owner ? "me" : "them")) }
+        try NotesPage(meta: meta, owner: owner, notes: nil, names: [:], model: "",
+                      speakers: SpeakerRecord(lines: lines, originalOwner: owner), revision: UUID()).store(file)
 
         let entry: [String: Any] = [
             "id": meta.id, "title": title, "app": meta.app,
@@ -560,9 +661,11 @@ enum TranscriptBuilder {
         guard let text = try? String(contentsOf: Paths.index, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").suffix(n).reversed().compactMap { line in
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let title = obj["title"] as? String, let file = obj["file"] as? String else { return nil }
+                  let title = obj["title"] as? String, let file = obj["file"] as? String,
+                  file.hasPrefix("Transcripts/"), Paths.isTranscript(String(file.dropFirst("Transcripts/".count))),
+                  Paths.isLeaf(obj["id"] as? String ?? "") else { return nil }
             return (obj["id"] as? String ?? "", title, Paths.root.appendingPathComponent(file),
-                    obj["started"] as? String ?? "", obj["notes_doc"] as? String)
+                    obj["started"] as? String ?? "", (obj["notes_doc"] as? String).flatMap { NotesDoc.firstLink(in: $0) == $0 ? $0 : nil })
         }
     }
 }

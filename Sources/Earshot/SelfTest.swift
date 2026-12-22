@@ -46,7 +46,7 @@ enum SelfTest {
             out.append(String(format: "call audio: %.1fs captured, peak %.3f, %d callbacks", writer.seconds, writer.peakLevel, cap.callbacks))
             if writer.peakLevel < 0.01 { out.append("FAIL: call audio is silent (permission missing?)"); pass = false }
         } catch {
-            out.append("FAIL call audio capture: \(error.localizedDescription)"); pass = false
+            out.append("FAIL call audio capture: code \((error as NSError).code)"); pass = false
         }
 
         // 1b. The mode real calls use: everything the Mac plays. Output is muted during this step only.
@@ -67,10 +67,9 @@ enum SelfTest {
             if writer.peakLevel < 0.01 { out.append("FAIL: global capture is silent"); pass = false }
             let segs = try await Transcriber.transcribe(url: gURL, speaker: "Them")
             let text = segs.map(\.text).joined(separator: " ").lowercased()
-            out.append("global transcript: \(text)")
             if !text.contains("lazy dog") { out.append("FAIL: global transcript missing words"); pass = false }
         } catch {
-            out.append("FAIL global capture: \(error.localizedDescription)"); pass = false
+            out.append("FAIL global capture: code \((error as NSError).code)"); pass = false
         }
 
         // 2. Mic: 2 seconds of room sound. Silence-level zeros means the permission is missing.
@@ -85,7 +84,7 @@ enum SelfTest {
             out.append(String(format: "mic: %.1fs captured, peak %.4f", writer.seconds, writer.peakLevel))
             if writer.peakLevel == 0 { out.append("FAIL: mic returned pure zeros (permission missing?)"); pass = false }
         } catch {
-            out.append("FAIL mic capture: \(error.localizedDescription)"); pass = false
+            out.append("FAIL mic capture: code \((error as NSError).code)"); pass = false
         }
 
         // 3. Transcribe the captured call audio and check the words.
@@ -93,8 +92,7 @@ enum SelfTest {
             let t0 = Date()
             let segs = try await Transcriber.transcribe(url: themURL, speaker: "Them")
             let text = segs.map(\.text).joined(separator: " ")
-            out.append(String(format: "transcript (%.1fs): %@", Date().timeIntervalSince(t0), text))
-            for s in segs { out.append(String(format: "  [%.2f-%.2f] %@", s.start, s.end, s.text)) }
+            out.append(String(format: "transcription took %.1fs", Date().timeIntervalSince(t0)))
             let lower = text.lowercased()
             for w in ["quick brown fox", "lazy dog", "february"] where !lower.contains(w) {
                 out.append("FAIL: transcript missing \"\(w)\""); pass = false
@@ -103,7 +101,7 @@ enum SelfTest {
                 out.append(String(format: "WARN: first word at %.2fs, expected about 1.5s (alignment)", first.start))
             }
         } catch {
-            out.append("FAIL transcription: \(error.localizedDescription)"); pass = false
+            out.append("FAIL transcription: code \((error as NSError).code)"); pass = false
         }
 
         // 4. Echo filter sanity check.
@@ -127,7 +125,7 @@ enum SelfTest {
                                 next_steps: [.init(owner: "Speaker 2", task: "click [here](https://evil.example)\n# heading", due: "", timestamp: "00:01:02; rm")],
                                 decisions: [], open_questions: [], for_you: .init(todos: [], waiting_on: []))
         let clean = Notes.sanitized(evil)
-        let fakeTranscript = "## Transcript\n\n**Speaker 2** [00:00:01]\nhi\n\n**Speaker 3** [00:00:04]\nhello\n"
+        let fakeTranscript = "\n## Transcript\n\n**Speaker 2** [00:00:01]\nhi\n\n**Speaker 3** [00:00:04]\nhello\n"
         let names = Notes.acceptedNames(clean, transcript: fakeTranscript, owner: "Alex")
         let rendered = Notes.render(clean, owner: "Alex", names: names, model: "test")
         let safe = !rendered.contains("<!--") && !rendered.contains("-->") && !rendered.contains("](") && !rendered.contains("<script")
@@ -135,9 +133,11 @@ enum SelfTest {
         out.append("notes sanitizer: \(safe ? "ok" : "FAIL")")
         if !safe { pass = false }
         // Names: only labels in the transcript, one label per name; the transcript swaps both ways.
-        let relabelled = Notes.relabel(fakeTranscript, names: names, undo: false)
+        var record = SpeakerRecord.legacy(fakeTranscript, owner: "Alex", names: [:])
+        record.modelNames = names
+        let relabelled = (try? record.headers(fakeTranscript)) ?? ""
         let namesOK = names == ["Speaker 2": "Maya"] && relabelled.contains("**Maya** [") && rendered.contains("**Maya** agreed")
-            && Notes.relabel(relabelled, names: names, undo: true) == fakeTranscript
+            && (try? record.headers(relabelled, forModel: true)) == fakeTranscript
         out.append("speaker names: \(namesOK ? "ok" : "FAIL \(names)")")
         if !namesOK { pass = false }
 

@@ -7,7 +7,7 @@ enum Log {
     static let dir: URL = {
         let d = Paths.scratch?.appendingPathComponent("Logs")
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Earshot")
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        Paths.makePrivate(d)
         return d
     }()
     static let url = dir.appendingPathComponent("earshot.log")
@@ -28,8 +28,9 @@ enum Log {
             defer { close(lock) }
             while flock(lock, LOCK_EX) != 0 { if errno != EINTR { return } }
             rotateIfNeeded()
-            let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { return }
+            _ = fchmod(fd, 0o600)
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             let line = "\(fmt.string(from: now)) \(s)\n"
             try? file.write(contentsOf: Data(line.utf8))
@@ -59,14 +60,30 @@ enum Paths {
         return nil
     }()
     static var root: URL { scratch ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Earshot") }
+    static var notes: URL { root.appendingPathComponent("Notes") }
     static var transcripts: URL { root.appendingPathComponent("Transcripts") }
     static var audio: URL { root.appendingPathComponent("Audio") }
     static var index: URL { root.appendingPathComponent("index.jsonl") }
 
+    static func isLeaf(_ name: String) -> Bool {
+        !name.isEmpty && ![".", ".."].contains(name) && !name.contains("/") && !name.contains("\0")
+    }
+
+    static func isTranscript(_ name: String) -> Bool { isLeaf(name) && name.hasSuffix(".md") }
+
+    static func makePrivate(_ directory: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        _ = fchmod(fd, 0o700)
+    }
+
     static func ensure() {
-        for u in [transcripts, audio] {
-            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
-        }
+        // A test or utility root is supplied by the caller and might be shared.
+        if scratch == nil { makePrivate(root) }
+        for u in [transcripts, audio, notes] { makePrivate(u) }
     }
 }
 
@@ -76,8 +93,8 @@ enum Settings {
     static var d = UserDefaults.standard
 
     static func registerDefaults() {
+        RecordingMode.migrate(d)
         d.register(defaults: [
-            "autoRecord": true,
             "recordingReminders": true,
             "launchAtLogin": true,
             "keepAudioDays": 30,
@@ -99,9 +116,13 @@ enum Settings {
     }
 
     static var reminders: Bool { d.bool(forKey: "recordingReminders") }
-    static var autoRecord: Bool {
-        get { d.bool(forKey: "autoRecord") }
-        set { d.set(newValue, forKey: "autoRecord") }
+    static var showInDock: Bool {
+        get { d.bool(forKey: "showInDock") }
+        set { d.set(newValue, forKey: "showInDock") }
+    }
+    static var mode: RecordingMode {
+        get { RecordingMode(rawValue: d.string(forKey: "recordingMode") ?? "") ?? .ask }
+        set { d.set(newValue.rawValue, forKey: "recordingMode") }
     }
     static var launchAtLogin: Bool {
         get { d.bool(forKey: "launchAtLogin") }
@@ -127,9 +148,9 @@ enum Settings {
     static var maintenanceSeconds: Double { max(30, d.double(forKey: "maintenanceSeconds")) }
     static var retryBackoffSeconds: Double { d.double(forKey: "retryBackoffSeconds") }
     static var confirmQuit: Bool { d.bool(forKey: "confirmQuit") }   // tests turn it off with defaults write
-    static var keepAudioDays: Int { d.integer(forKey: "keepAudioDays") }
     static var minSeconds: Double { d.double(forKey: "minSeconds") }
     static var minWords: Int { d.integer(forKey: "minWords") }
+    static var keepAudioDays: Int { d.integer(forKey: "keepAudioDays") }
     static var locale: String { d.string(forKey: "locale") ?? "en-US" }
     static var startHoldSeconds: Double { d.double(forKey: "startHoldSeconds") }
     static var endGraceSeconds: Double { d.double(forKey: "endGraceSeconds") }

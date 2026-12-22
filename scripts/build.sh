@@ -3,7 +3,7 @@
 # Usage: scripts/build.sh [--install]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swift build -c release
+swift build -c release --disable-automatic-resolution
 if [[ "${1:-}" == "--install" ]]; then
   # Leave any running build intact until it has shut down. The signed staging
   # copy is temporary so Spotlight cannot open a spare app after installation.

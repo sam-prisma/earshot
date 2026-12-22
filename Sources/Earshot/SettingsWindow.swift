@@ -2,6 +2,17 @@ import Combine
 import AppKit
 import SwiftUI
 
+extension NSWindow {
+    /// An accessory app has no Dock tile to restore a minimized window.
+    func presentInFront() {
+        collectionBehavior.insert(.moveToActiveSpace)
+        if isMiniaturized { deminiaturize(nil) }
+        makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if !NSApp.isActive { orderFrontRegardless() }
+    }
+}
+
 /// Earshot's settings window: everything the menu doesn't need to show. Values live where they always did
 /// (UserDefaults, Profile.txt, Vocabulary.txt, the keychain), so the files still work by hand.
 final class SettingsWindow {
@@ -28,8 +39,7 @@ final class SettingsWindow {
         }
         model?.pane = pane
         model?.reloadFiles()
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
+        window?.presentInFront()
     }
 }
 
@@ -74,13 +84,36 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 /// Live state for the window. Plain settings bind through @AppStorage in the views; this holds what needs code.
 final class SettingsModel: ObservableObject {
     weak var app: AppController?
-    @Published var launchAtLogin = LoginAgent.enabled
-    @Published var accessibility = Participants.trusted
-    @Published var voiceSaved = Voiceprint.exists
+    @Published var calendarNames = CalendarNames.enabled
+    @Published var calendarError = ""
+    @Published var requestingCalendar = false
+
+    @MainActor func setCalendar(_ on: Bool) {
+        calendarError = ""
+        if !on {
+            calendarNames = false
+            Settings.d.set(false, forKey: "calendarNames")
+            return
+        }
+        requestingCalendar = true
+        Task {
+            calendarNames = await CalendarNames.request()
+            Settings.d.set(calendarNames, forKey: "calendarNames")
+            requestingCalendar = false
+            if !calendarNames {
+                calendarError = "Allow Calendar access in System Settings > Privacy & Security > Calendars, then turn this on again."
+            }
+        }
+    }
+
+    @Published var launchAtLogin = true
+    @Published var accessibility = false
+    @Published var voiceSaved = false
     @Published var profileName = ""
     @Published var profileAbout = ""
     @Published var vocabulary = ""
     @Published var apiKeyField = ""
+    @Published var apiAddress = APIConfig.baseURL
     @Published var apiModels: [String] = Settings.d.stringArray(forKey: "apiModels") ?? []
     @Published var apiStatus = ""
     @Published var redoStatus = ""
@@ -90,9 +123,11 @@ final class SettingsModel: ObservableObject {
     @Published var vocabSaved = true
     let learn = LearnVoiceModel()
 
-    init(app: AppController?) {
+    let version: String
+    init(app: AppController?, previewVersion: String? = nil) {
         self.app = app
-        reloadFiles()
+        self.version = previewVersion ?? "Earshot \(Updates.version) (build \(Updates.build))"
+        if previewVersion == nil { reloadFiles() }
     }
 
     func reloadFiles() {
@@ -117,7 +152,8 @@ final class SettingsModel: ObservableObject {
     func saveAPIKey() {
         let k = apiKeyField.trimmingCharacters(in: .whitespaces)
         guard !k.isEmpty else { return }
-        APIConfig.setKey(k, for: URL(string: APIConfig.baseURL))
+        guard let base = APIConfig.endpoint else { apiStatus = "Use HTTPS or localhost without credentials or query parameters."; return }
+        APIConfig.setKey(k, for: base)
         apiKeyField = ""
         apiStatus = "Key saved in your keychain for this address."
     }
@@ -134,7 +170,7 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    var apiKeySaved: Bool { APIConfig.key(for: URL(string: APIConfig.baseURL)) != nil }
+    var apiKeySaved: Bool { APIConfig.key(for: APIConfig.endpoint) != nil }
 }
 
 struct SettingsView: View {
@@ -179,7 +215,7 @@ struct GeneralPane: View {
     @ObservedObject private var updates = Updates.shared
     @AppStorage("automaticUpdates") private var automaticUpdates = true
     @ObservedObject var model: SettingsModel
-    @AppStorage("autoRecord") private var autoRecord = true
+    @AppStorage("recordingMode") private var mode = RecordingMode.ask.rawValue
     @AppStorage("recordingReminders") private var reminders = true
     @AppStorage("recentCount") private var recentCount = 3
     @AppStorage("keepAudioDays") private var keepAudioDays = 30
@@ -189,8 +225,19 @@ struct GeneralPane: View {
     var body: some View {
         Form {
             Section {
+                Picker("When a call starts", selection: $mode) {
+                    ForEach(RecordingMode.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                }.pickerStyle(.radioGroup)
+                    .onChange(of: mode) { _, _ in model.app?.refreshIcon() }
+                Note("Tell everyone before recording. Muting yourself in the call still lets Earshot hear you and the room.")
+                Toggle("Remind me if Earshot is closed", isOn: $reminders)
+                    .onChange(of: reminders) { _, on in ReminderAgent.configure(on) }
+                Note("A background helper checks for calls even after you quit. It stays quiet during a pause. Open Earshot to use your recording choice.")
+            } header: { Text("Recording") }
+
+            Section {
                 HStack {
-                    Text("Earshot \(Updates.version) (build \(Updates.build))")
+                    Text(model.version)
                     Spacer()
                     Button("Check for Updates…") { updates.check() }.disabled(updates.working || updates.waiting)
                 }
@@ -212,15 +259,6 @@ struct GeneralPane: View {
                     }
                 }
             } header: { Text("Updates") }
-
-            Section {
-                Toggle("Record calls automatically", isOn: $autoRecord)
-                    .onChange(of: autoRecord) { _, _ in model.app?.refreshIcon() }
-                Note("Starts when Zoom, Teams, Meet, Slack, FaceTime or another call app is using your mic, and stops when the call ends. Nothing joins the call.")
-                Toggle("Remind me when recording is off", isOn: $reminders)
-                    .onChange(of: reminders) { _, on in ReminderAgent.configure(on) }
-                Note("A background helper checks for calls even after you quit. It stays quiet during a pause. Only you can turn recording back on.")
-            } header: { Text("Recording") }
 
             Section {
                 Picker("Speech engine", selection: $speechEngine) {
@@ -267,17 +305,19 @@ struct GeneralPane: View {
 
 struct NotesPane: View {
     @ObservedObject var model: SettingsModel
+    @AppStorage("whenNotesReady") private var arrival = WhenReady.notify.rawValue
     @AppStorage("notesEnabled") private var notesEnabled = true
-    @AppStorage("notesProvider") private var provider = NotesProvider.claude.rawValue
+    @AppStorage("notesProvider") private var provider = NotesProvider.local.rawValue
     @AppStorage("notesModel") private var claudeModel = "sonnet"
     @AppStorage("codexModel") private var codexModel = ""
     @AppStorage("apiModel") private var apiModel = ""
-    @AppStorage("apiBaseURL") private var apiBase = ""
+    private var apiBase: Binding<String> { $model.apiAddress }
 
-    private var current: NotesProvider { NotesProvider(rawValue: provider) ?? .claude }
+    private var current: NotesProvider { NotesProvider(rawValue: provider) ?? .local }
 
     private var modelBinding: Binding<String> {
         switch current {
+        case .local: return .constant("")
         case .claude: return $claudeModel
         case .codex: return Binding(get: { codexModel.isEmpty ? NotesProvider.codex.model : codexModel }, set: { codexModel = $0 })
         case .api: return $apiModel
@@ -288,15 +328,28 @@ struct NotesPane: View {
         Form {
             Section {
                 Toggle("Write notes after each call", isOn: $notesEnabled)
-                Note("Transcripts are always made on this Mac. For notes, the provider below receives the transcript, profile, vocabulary and names from the call window.")
+                if current == .local {
+                    Note("Notes are written on this Mac. Making a Claude page sends a separate copy to Claude.")
+                } else {
+                    Note("The provider below receives the transcript, profile, vocabulary and names from the call window.")
+                }
             }
 
             Section {
-                Note("To make a private Claude Doc for one call, choose Claude Docs in the menu or Make Claude Doc on the notes notification. Claude Code sends the notes, including names and call details, to its signed-in claude.ai account. The Doc excludes the transcript and audio. Use Copy Notes Link when it’s ready. Share access in Claude.")
-                if let problem = NotesDoc.problem {
+                Picker("When notes are ready", selection: $arrival) {
+                    ForEach(WhenReady.allCases, id: \.rawValue) { option in
+                        Text(option.label).tag(option.rawValue)
+                    }
+                }.labelsHidden().pickerStyle(.radioGroup)
+                Note("A Claude page sends team notes and names to claude.ai through Claude Code. It’s private until you share it. Your personal list, transcript and audio stay out.")
+                Note("FaceTime skips automatic Claude pages. You can make one from the menu.")
+                if arrival == WhenReady.claude.rawValue, let problem = NotesDoc.problem {
                     Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                 }
-            } header: { Text("Sharing") }
+                if arrival != WhenReady.notify.rawValue {
+                    Note("Automatic opening waits for calls and screen sharing to end. Allow Accessibility so Earshot can check.")
+                }
+            } header: { Text("When notes are ready") }
 
             Section {
                 Picker("Notes by", selection: $provider) {
@@ -309,32 +362,40 @@ struct NotesPane: View {
                 Note(providerNote)
             } header: { Text("Who writes the notes") }
 
-            Section {
-                let choices = ModelCatalog.choices(current)
-                if !choices.isEmpty {
-                    Picker("Model", selection: modelBinding) {
-                        ForEach(choices, id: \.id) { c in
-                            Text(c.note.isEmpty ? c.label : "\(c.label)  ·  \(c.note)").tag(c.id)
-                        }
-                        if !modelBinding.wrappedValue.isEmpty, !choices.contains(where: { $0.id == modelBinding.wrappedValue }) {
-                            Text(modelBinding.wrappedValue).tag(modelBinding.wrappedValue)
+            if current != .local {
+                Section {
+                    let choices = ModelCatalog.choices(current)
+                    if !choices.isEmpty {
+                        Picker("Model", selection: modelBinding) {
+                            ForEach(choices, id: \.id) { c in
+                                Text(c.note.isEmpty ? c.label : "\(c.label)  ·  \(c.note)").tag(c.id)
+                            }
+                            if !modelBinding.wrappedValue.isEmpty, !choices.contains(where: { $0.id == modelBinding.wrappedValue }) {
+                                Text(modelBinding.wrappedValue).tag(modelBinding.wrappedValue)
+                            }
                         }
                     }
+                    TextField(choices.isEmpty ? "Model name" : "Or type any model name", text: modelBinding)
+                        .textFieldStyle(.roundedBorder)
+                    Note(costNote)
                 }
-                TextField(choices.isEmpty ? "Model name" : "Or type any model name", text: modelBinding)
-                    .textFieldStyle(.roundedBorder)
-                Note(costNote)
             }
 
             if current == .api {
                 Section {
-                    TextField("Server address", text: $apiBase, prompt: Text("https://api.openai.com/v1"))
+                    Note("Use HTTPS or localhost. Put keys only in the key field. Redirects are blocked.")
+                    TextField("Server address", text: apiBase, prompt: Text("https://api.openai.com/v1"))
                         .textFieldStyle(.roundedBorder)
+                        .onChange(of: model.apiAddress) { _, address in
+                            APIConfig.baseURL = APIConfig.validated(address)?.absoluteString ?? ""
+                            model.apiKeyField = ""
+                            model.apiStatus = ""
+                        }
                     HStack {
-                        Button("OpenAI") { apiBase = "https://api.openai.com/v1" }
-                        Button("OpenRouter") { apiBase = "https://openrouter.ai/api/v1" }
-                        Button("Ollama on this Mac") { apiBase = "http://localhost:11434/v1" }
-                        Button("LM Studio") { apiBase = "http://localhost:1234/v1" }
+                        Button("OpenAI") { model.apiAddress = "https://api.openai.com/v1" }
+                        Button("OpenRouter") { model.apiAddress = "https://openrouter.ai/api/v1" }
+                        Button("Ollama on this Mac") { model.apiAddress = "http://localhost:11434/v1" }
+                        Button("LM Studio") { model.apiAddress = "http://localhost:1234/v1" }
                     }
                     .controlSize(.small)
                     HStack {
@@ -344,7 +405,7 @@ struct NotesPane: View {
                         Button("Save Key") { model.saveAPIKey() }.disabled(model.apiKeyField.isEmpty)
                     }
                     HStack {
-                        Button("Find Models") { model.refreshModels() }.disabled(apiBase.isEmpty)
+                        Button("Find Models") { model.refreshModels() }.disabled(APIConfig.endpoint == nil)
                         if !model.apiStatus.isEmpty { Text(model.apiStatus).font(.callout).foregroundStyle(.secondary) }
                     }
                 } header: { Text("Server") }
@@ -358,7 +419,7 @@ struct NotesPane: View {
                     }
                     if !model.redoStatus.isEmpty { Text(model.redoStatus).font(.callout).foregroundStyle(.secondary) }
                 }
-                Note("Rewrites the notes and can correct speaker names and words in the transcript. Any existing Claude Doc stays unchanged.")
+                Note("Rewrites the notes and can correct speaker names and words in the transcript. Any existing Claude page stays unchanged.")
             }
         }
         .formStyle(.grouped)
@@ -366,6 +427,7 @@ struct NotesPane: View {
 
     private var providerNote: String {
         switch current {
+        case .local: return "Apple Intelligence selects highlights and Earshot picks out explicit decisions and promises in English. No account needed. Check for missed tasks."
         case .claude: return "Uses the Claude Code app you're signed into, so notes come out of your Claude plan. Nothing else to set up."
         case .codex: return "Uses the Codex CLI you're signed into, so notes come out of your ChatGPT plan. Codex runs with every tool turned off."
         case .api: return "Any OpenAI-compatible server: OpenAI, OpenRouter, or a local model on this Mac with Ollama or LM Studio."
@@ -374,6 +436,7 @@ struct NotesPane: View {
 
     private var costNote: String {
         switch current {
+        case .local: return ""
         case .claude: return "Sonnet is the best balance. A 25-minute call measured about $0.11 at pay-as-you-go prices, Haiku about $0.01. On a Claude plan it comes out of your usage instead."
         case .codex: return "gpt-6.2-sol is the best balance. gpt-6-luna is quicker and lighter on your plan but sometimes gives a task to the wrong person."
         case .api: return "For a local model, pick one with at least 8B parameters; small ones miss next steps and names. Hosted: a mini or flash class model is plenty."
@@ -409,6 +472,15 @@ struct SpeakersPane: View {
                 }
                 Note("Reading one short paragraph lets Earshot pick you out when others share your mic. Saved only on this Mac as numbers, not audio, and it improves after each call.")
             }
+
+            Section {
+                Toggle("Use Calendar titles and invited names",
+                       isOn: Binding(get: { model.calendarNames }, set: { model.setCalendar($0) }))
+                    .disabled(model.requestingCalendar)
+                Note("Only calendars added to the Mac’s Calendar app are visible. macOS asks for full access. Earshot only reads events. Titles and names you use can reach your notes provider.")
+                Note("Invited names are suggestions only. Earshot skips overlapping, all-day and private events, and events whose privacy it can’t check.")
+                if !model.calendarError.isEmpty { Text(model.calendarError).foregroundStyle(.orange) }
+            } header: { Text("Calendar") }
 
             Section {
                 Toggle("Read names from the call window", isOn: $readParticipants)

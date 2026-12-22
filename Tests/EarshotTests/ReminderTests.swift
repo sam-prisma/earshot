@@ -1,6 +1,57 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Earshot
+
+extension ScratchCalls {
+    @Test @MainActor func cancelIsDefault() {
+        _ = NSApplication.shared
+        let alert = AppDelegate.quitAlert()
+        alert.layout()
+        #expect(alert.buttons.map(\.title) == ["Cancel", "Pause for 1 Hour", "Quit"])
+        #expect(alert.window.defaultButtonCell === alert.buttons[0].cell)
+    }
+
+    @Test @MainActor func dockMenu() throws {
+        let suite = "DockTests." + UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let app = NSApplication.shared
+        let old = (Settings.d, Paths.scratch, app.activationPolicy())
+        Settings.d = try #require(UserDefaults(suiteName: suite))
+        Paths.scratch = root
+        defer {
+            app.setActivationPolicy(old.2)
+            Settings.d.removePersistentDomain(forName: suite)
+            (Settings.d, Paths.scratch) = (old.0, old.1)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let controller = AppController()
+        let menu = NSMenu()
+        func populate() throws -> NSMenuItem {
+            controller.populate(menu, status: "Ready", recording: false, micOff: false,
+                                unavailable: false, providerMenu: NSMenuItem())
+            return try #require(menu.item(withTitle: "Show in Dock"))
+        }
+        // Startup reads this choice before applicationDidFinishLaunching registers defaults.
+        EarshotMain.applyDockPreference()
+        #expect(app.activationPolicy() == .accessory)
+        Settings.registerDefaults()
+        #expect(try populate().state == .off)
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: "Show in Dock"))
+        #expect(app.activationPolicy() == .regular)
+        Settings.d = try #require(UserDefaults(suiteName: suite))
+        #expect(try populate().state == .on)
+        app.setActivationPolicy(.accessory)
+        EarshotMain.applyDockPreference()
+        #expect(app.activationPolicy() == .regular)
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: "Show in Dock"))
+        #expect(app.activationPolicy() == .accessory)
+        #expect(try populate().state == .off)
+        #expect(Settings.mode == .ask)
+        #expect(Settings.confirmQuit)
+        #expect(menu.item(withTitle: "Quit Earshot")?.action != #selector(NSApplication.terminate(_:)))
+        #expect(EarshotMain.mainMenu().items.first?.submenu?.item(withTitle: "Quit Earshot")?.keyEquivalent == "q")
+    }
+}
 
 @Test func reminders() throws {
     let zoom = try #require(CallApps.classify(AudioProc(object: 1, pid: 99999, bundleID: "us.zoom.xos", input: true, output: false)))

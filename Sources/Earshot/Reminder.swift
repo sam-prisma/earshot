@@ -36,6 +36,12 @@ struct SettingsReopen {
         defaults.synchronize()
     }
 
+    func forward(to app: NSRunningApplication) {
+        send(to: app.processIdentifier, from: getpid())
+        DistributedNotificationCenter.default().postNotificationName(Self.wake, object: nil,
+                                                                      userInfo: nil, deliverImmediately: true)
+    }
+
     func take(for pid: pid_t, now: Date = Date()) -> pid_t? {
         guard let request = defaults.dictionary(forKey: key),
               let sent = request["sent"] as? Date else { return nil }
@@ -79,7 +85,7 @@ enum ReminderAgent {
             } else if loaded { return }
             let status = LoginAgent.launchctl(["bootstrap", LoginAgent.domain, plist.path])
             if status != 0 { Log.info("reminder agent bootstrap failed: \(status)") }
-        } catch { Log.info("reminder agent setup failed: \(error)") }
+        } catch { Log.info("reminder agent setup failed: code \((error as NSError).code)") }
     }
 
     static var recorder: NSRunningApplication? {
@@ -105,9 +111,7 @@ enum ReminderAgent {
                 return
             }
             NSApp.yieldActivation(to: app)
-            SettingsReopen(defaults: Settings.d).send(to: app.processIdentifier, from: getpid())
-            DistributedNotificationCenter.default().postNotificationName(SettingsReopen.wake, object: nil,
-                                                                          userInfo: nil, deliverImmediately: true)
+            SettingsReopen(defaults: Settings.d).forward(to: app)
         }
     }
 
@@ -134,22 +138,25 @@ enum ReminderAgent {
         var visible = gate.notified
         let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
             restoreAccessoryPolicy()   // also catch a late promotion by LaunchServices
-            guard Settings.reminders else { return }
+            guard Settings.reminders, Settings.mode != .manual else {
+                if visible { Notify.clearReminder(); visible = false }
+                return
+            }
             let app = recorder
-            let auto = Settings.autoRecord
+            // A running recorder owns all three modes.
             // No second Core Audio poll during normal use. After a banner we track the end of
             // this call even if the user just switched recording back on.
-            if app != nil, auto, !gate.notified { gate = ReminderGate(); return }
+            if app != nil, !gate.notified { gate = ReminderGate(); return }
             let caller = CallDetector.activeCallers().first
             let now = Date()
             let recording = app.map { Int($0.processIdentifier) == Settings.d.integer(forKey: "recordingPID") } ?? false
             let paused = (Settings.pausedUntil ?? .distantPast) > now
             let wasSent = gate.notified
-            let send = gate.check(now: now, caller: caller, recorderRunning: app != nil, autoRecord: auto,
+            let send = gate.check(now: now, caller: caller, recorderRunning: app != nil, autoRecord: true,
                                   recording: recording, paused: paused, hold: Settings.startHoldSeconds, grace: Settings.endGraceSeconds)
             if wasSent != gate.notified { Settings.d.set(gate.notified, forKey: "reminderSent") }
             if send, let caller { Notify.shared.recordingOff(app: caller.name); visible = true }
-            if visible && (!gate.notified || recording || paused || (app != nil && auto)) {
+            if visible && (!gate.notified || recording || paused || app != nil) {
                 Notify.clearReminder()
                 visible = false
             }

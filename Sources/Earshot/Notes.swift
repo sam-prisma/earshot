@@ -119,24 +119,29 @@ enum Notes {
     """
 
     /// Runs the chosen notes model on the transcript file and returns validated notes.
-    /// `previousNames` (from an earlier run) is undone in the text sent, so the model sees the original labels.
-    static func generate(transcript url: URL, roster: [String: Int]?, previousNames: [String: String]?) async throws -> MeetingNotes {
-        let provider = NotesProvider.current
+    /// Send original labels and corrected assignments. Older calls can import a one-to-one name map.
+    static func generate(transcript url: URL, roster: [String: Int]?, previousNames: [String: String]?,
+                         provider: NotesProvider = .current, destination: String? = nil) async throws -> MeetingNotes {
         if let problem = provider.problem { throw NotesError("\(provider.label): \(problem)") }
         let md = try String(contentsOf: url, encoding: .utf8)
-        let body = relabel(stripNotes(md), names: storedNames(md) ?? previousNames ?? [:], undo: true)
+        let record = try NotesPage.existing(url)?.speakers ?? SpeakerRecord.legacy(md, owner: Profile.load().name, names: storedNames(md) ?? previousNames ?? [:])
+        let body = try record.headers(modelText(md), forModel: true)
+        if provider == .local {
+            return try await LocalNotes.make(body, owner: record.originalOwner)
+        }
+        let confirmed = record.edits.names.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" }.joined(separator: ", ")
         let me = Profile.load()
         let terms = Vocabulary.load().terms
         let known = terms.isEmpty ? "" : "Known terms and names (for spelling):\n" + terms.joined(separator: ", ") + "\n\n"
-        let seen = (roster ?? [:]).sorted { $0.value > $1.value }.prefix(40).map(\.key)
+        let seen = Participants.suggestions(roster, owner: me.name).prefix(40)
         let rosterText = seen.isEmpty ? "" : "Participant list (names read from the call window during the call; may include interface text):\n" + seen.joined(separator: ", ") + "\n\n"
-        let prompt = "\(known)\(rosterText)Write the notes for this meeting.\n\n<transcript>\n\(body)\n</transcript>"
+        let prompt = "User-corrected names take priority: \(confirmed)\n\(known)\(rosterText)Write the notes for this meeting.\n\n<transcript>\n\(body)\n</transcript>"
 
         let t0 = Date()
-        let (json, cost) = try await provider.run(system: systemPrompt(me), prompt: prompt, schema: schema)
+        let (json, cost) = try await provider.run(system: systemPrompt(me), prompt: prompt, schema: schema, destination: destination)
         let notes = sanitized(try JSONDecoder().decode(MeetingNotes.self, from: json))
         Log.info(String(format: "notes by %@ in %.0fs, %d todos for you, %d topics, %d of %d speakers named%@",
-                        provider.modelLabel, Date().timeIntervalSince(t0), notes.for_you.todos.count, notes.topics.count,
+                        provider.label, Date().timeIntervalSince(t0), notes.for_you.todos.count, notes.topics.count,
                         notes.speakers.filter { !$0.name.isEmpty }.count, notes.speakers.count,
                         cost.map { String(format: ", cost-equivalent $%.3f", $0) } ?? ""))
         return notes
@@ -181,6 +186,15 @@ enum Notes {
             })
     }
 
+    static func modelText(_ md: String) -> String {
+        let text = stripNotes(md)
+        guard text.hasPrefix("---\n"), let close = text.range(of: "\n---\n") else { return text }
+        let header = text[..<close.lowerBound].components(separatedBy: "\n").filter {
+            !$0.hasPrefix("notes_doc:") && !$0.hasPrefix("audio:")
+        }
+        return header.joined(separator: "\n") + text[close.lowerBound...]
+    }
+
     static func stripNotes(_ md: String) -> String {
         guard let a = md.range(of: startMarker), let b = md.range(of: endMarker), a.upperBound <= b.lowerBound else { return md }
         return String(md[..<a.lowerBound]) + String(md[b.upperBound...])
@@ -221,7 +235,9 @@ enum Notes {
         let taken = headerNames(in: md)
         var out: [String: String] = [:]
         var used = Set<String>()
+        let candidates = Participants.others(n.speakers.map(\.name), owner: owner, context: n.participants)
         for s in n.speakers {
+            guard candidates.contains(s.name) else { continue }
             let name = s.name.trimmingCharacters(in: .whitespaces)
             guard labels.contains(s.label), out[s.label] == nil, !name.isEmpty, name.count <= 40,
                   name.lowercased() != owner.lowercased(), !taken.contains(name.lowercased()),
@@ -229,17 +245,6 @@ enum Notes {
                   name.range(of: #"^Speaker \d+$"#, options: .regularExpression) == nil,
                   used.insert(name.lowercased()).inserted else { continue }
             out[s.label] = name
-        }
-        return out
-    }
-
-    /// Swaps speaker headers in transcript lines ("**Speaker 2** [" <-> "**Maya** [").
-    static func relabel(_ md: String, names: [String: String], undo: Bool) -> String {
-        guard !names.isEmpty else { return md }
-        var out = md
-        for (label, name) in names {
-            let (from, to) = undo ? (name, label) : (label, name)
-            out = out.replacingOccurrences(of: "\n**\(from)** [", with: "\n**\(to)** [")
         }
         return out
     }
@@ -269,10 +274,11 @@ enum Notes {
         var who = [owner]
         let labels = Set(n.speakers.map(\.label).filter { $0.range(of: #"^Speaker \d+$"#, options: .regularExpression) != nil })
         for l in labels.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
-            who.append(names[l].map { "\($0) (\(l))" } ?? l)
+            let person = names[l] ?? l
+            if !who.contains(where: { $0.lowercased() == person.lowercased() }) { who.append(person) }
         }
-        let extra = n.participants.filter { p in
-            p.lowercased() != owner.lowercased() && !names.values.contains { $0.lowercased() == p.lowercased() }
+        let extra = Participants.others(n.participants, owner: owner, context: who).filter { p in
+            !who.contains { $0.lowercased() == p.lowercased() } && !names.values.contains { $0.lowercased() == p.lowercased() }
         }
         var s = "**On this call:** \(who.joined(separator: ", "))"
         if !extra.isEmpty { s += ". Also listed: \(extra.joined(separator: ", "))" }
@@ -307,17 +313,40 @@ enum Notes {
         return s
     }
 
-    /// Puts the notes block into the transcript file (replacing an older one), applies speaker names to the
-    /// transcript headers and front matter, and, when the call had no real title, uses the model's title.
-    /// Returns the speaker names that were applied, for session.json.
-    @discardableResult
-    static func apply(_ n: MeetingNotes, to url: URL, meta: SessionMeta) throws -> [String: String] {
-        let owner = Profile.load().name
+    static func apply(_ n: MeetingNotes, to url: URL, meta: SessionMeta) throws -> NotesPage {
         let original = try String(contentsOf: url, encoding: .utf8)
-        var md = relabel(original, names: storedNames(original) ?? meta.speakerNames ?? [:], undo: true)
-        let names = acceptedNames(n, transcript: md, owner: owner)
-        md = relabel(md, names: names, undo: false)
-        let block = "\(startMarker)\n\(render(n, owner: owner, names: names, model: NotesProvider.current.modelLabel))\(endMarker)"
+        let existing = try NotesPage.existing(url)
+        let owner = existing?.speakers?.originalOwner ?? Profile.load().name
+        var record = existing?.speakers ?? SpeakerRecord.legacy(original, owner: owner, names: storedNames(original) ?? meta.speakerNames ?? [:])
+        record.modelNotes = n
+        let headers = record.labels.map { "**\($0)** [00:00:00]" }.joined(separator: "\n")
+        record.modelNames = acceptedNames(n, transcript: headers, owner: owner)
+        var page = NotesPage(meta: meta, owner: owner, notes: n, names: [:], model: NotesProvider.current.modelLabel, speakers: record)
+        try persist(&page, to: url, original: original, applyFixes: true)
+        return page
+    }
+
+    static func persist(_ page: inout NotesPage, to url: URL, original: String, applyFixes: Bool) throws {
+        guard let record = page.speakers else { throw NotesError("No speaker labels available.") }
+        let meta = page.meta, names = record.names, owner = record.name(record.originalOwner)
+        var md = try record.headers(original)
+        let map = try JSONSerialization.data(withJSONObject: names, options: [.sortedKeys])
+        md = setFrontMatter(md, "speaker_names", String(decoding: map, as: UTF8.self))
+        let count = Set(record.lines.indices.map { record.name(record.label($0)).lowercased() }).count
+        md = setFrontMatter(md, "speakers", String(count))
+        page.revision = UUID()
+        page.names = names
+        page.owner = owner
+        page.notes = record.resolved()
+        if let people = page.notes?.participants {
+            page.notes?.participants = [owner] + Participants.others(people, owner: owner, context: Array(names.values))
+        }
+        guard let n = page.notes else {
+            try page.save(url)
+            try md.write(to: url, atomically: true, encoding: .utf8)
+            return
+        }
+        let block = "\(startMarker)\n\(render(n, owner: owner, names: names, model: page.model))\(endMarker)"
         if let a = md.range(of: startMarker), let b = md.range(of: endMarker), a.upperBound <= b.lowerBound {
             md.replaceSubrange(a.lowerBound..<b.upperBound, with: block)
         } else if let t = md.range(of: "\n## Transcript") {
@@ -325,10 +354,8 @@ enum Notes {
         } else {
             md += "\n" + block + "\n"
         }
-        let mapJSON = (try? JSONSerialization.data(withJSONObject: names, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        md = setFrontMatter(md, "speaker_names", mapJSON)
         if let link = NotesDoc.link(in: original) { md = NotesDoc.withLinkLine(md, link) }
-        md = applyCorrections(n.corrections ?? [], to: md)
+        if applyFixes { md = applyCorrections(n.corrections ?? [], to: md) }
         let people = n.participants.map { "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" }.joined(separator: ", ")
         md = setFrontMatter(md, "participants", "[\(people)]")
         if meta.title == nil, !n.title.isEmpty {
@@ -338,12 +365,9 @@ enum Notes {
             md = md.replacingOccurrences(of: "\n# \(generic)\n", with: "\n# \(clean)\n")
             TranscriptBuilder.updateIndexTitle(id: meta.id, title: clean)
         }
-        // The transcript (with its speaker map) is the record; Action Items is a convenience and must not
-        // turn a finished transcript into a failed one.
+        try page.save(url)
         try md.write(to: url, atomically: true, encoding: .utf8)
-        do { try ActionItems.update(meta: meta, notes: n, transcriptName: url.lastPathComponent) }
-        catch { Log.info("action items not updated: \(error.localizedDescription)") }
-        return names
+        try ActionItems.update(meta: meta, notes: n, transcriptName: url.lastPathComponent)
     }
 
     /// Fixes misheard words in the transcript part only (never the notes or front matter), exact matches only.
@@ -392,14 +416,21 @@ enum ActionItems {
         let waiting = notes.for_you.waiting_on
         var text = (try? String(contentsOf: url, encoding: .utf8)) ?? "# Action Items\n\nYour to-dos and what you're waiting on, from every recorded call, newest first.\n"
         let open = "<!-- call:\(meta.id) -->", close = "<!-- /call:\(meta.id) -->"
+        var completed = Set<String>()
         if let a = text.range(of: open), let b = text.range(of: close), a.upperBound <= b.lowerBound {
+            for line in text[a.lowerBound..<b.upperBound].split(separator: "\n") where line.lowercased().hasPrefix("- [x] ") {
+                completed.insert(String(line.dropFirst(6)))
+            }
             text.removeSubrange(a.lowerBound..<b.upperBound)
         }
         if !mine.isEmpty || !waiting.isEmpty {
             let df = DateFormatter(); df.dateFormat = "EEE MMM d"
             let link = "Transcripts/\(transcriptName)".replacingOccurrences(of: " ", with: "%20")
             var block = "\(open)\n### \(df.string(from: meta.started)) · \(meta.title ?? notes.title)\n\n📄 **[Open transcript and notes →](\(link))**\n\n"
-            for a in mine { block += "- [ ] \(a.task)\(a.due.isEmpty ? "" : " (due \(a.due))")\n" }
+            for a in mine {
+                let task = a.task + (a.due.isEmpty ? "" : " (due \(a.due))")
+                block += (completed.contains(task) ? "- [x] " : "- [ ] ") + task + "\n"
+            }
             if !waiting.isEmpty {
                 block += "\nWaiting on:\n"
                 for w in waiting { block += "- \(w.who): \(w.item)\(w.due.isEmpty ? "" : " (due \(w.due))")\n" }

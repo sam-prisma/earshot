@@ -1,3 +1,4 @@
+import CoreAudio
 import AppKit
 import Foundation
 
@@ -64,8 +65,8 @@ enum CallApps {
 
 enum CallDetector {
     /// Call apps currently holding the mic, native apps first.
-    static func activeCallers() -> [CallCandidate] {
-        let found = CA.snapshot().filter(\.input).compactMap { CallApps.classify($0) }
+    static func activeCallers(_ snapshot: [AudioProc] = CA.snapshot()) -> [CallCandidate] {
+        let found = snapshot.filter(\.input).compactMap { CallApps.classify($0) }
         var seen = Set<String>()
         let unique = found.filter { seen.insert($0.name).inserted }
         return unique.sorted { !$0.isBrowser && $1.isBrowser }
@@ -74,7 +75,7 @@ enum CallDetector {
 
 /// Reads Chrome tab URLs and titles (Automation permission) to name web calls.
 enum BrowserTabs {
-    struct Meeting { let app: String; let title: String? }
+    struct Meeting { let app: String; let title: String?; var key: String? }
 
     static func chromeTabs() -> [(url: String, title: String)] {
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty else { return [] }
@@ -95,7 +96,7 @@ enum BrowserTabs {
         """
         var err: NSDictionary?
         guard let result = NSAppleScript(source: src)?.executeAndReturnError(&err).stringValue else {
-            if let err { Log.info("chrome tabs unavailable: \(err[NSAppleScript.errorMessage] ?? err)") }
+            Log.info("chrome tabs unavailable")
             return []
         }
         return result.split(separator: "\n").compactMap { line in
@@ -106,25 +107,32 @@ enum BrowserTabs {
     }
 
     /// Picks the tab most likely to be the live call. A Meet link with a meeting code beats an idle Teams tab.
-    static func meeting() -> Meeting? {
+    static func meeting(_ tabs: [(url: String, title: String)] = chromeTabs()) -> Meeting? {
         var best: (rank: Int, meeting: Meeting)?
-        func offer(_ rank: Int, _ m: Meeting) { if best == nil || rank < best!.rank { best = (rank, m) } }
         let teamsIdle = ["chat", "activity", "calendar", "teams", "files", "apps", "communities", "onedrive", "people"]
-        for tab in chromeTabs() {
-            let u = tab.url.lowercased()
+        for tab in tabs {
+            func offer(_ rank: Int, _ m: Meeting) {
+                guard best == nil || rank < best!.rank else { return }
+                var chosen = m
+                if CalendarNames.enabled, let url = URL(string: tab.url) { chosen.key = CalendarNames.key(url) }
+                best = (rank, chosen)
+            }
+            guard let url = URL(string: tab.url), url.scheme?.lowercased() == "https",
+                  let host = url.host?.lowercased() else { continue }
+            let u = url.path.lowercased()
             let title = tab.title
-            if u.range(of: #"meet\.google\.com/[a-z]{3,4}-[a-z]{3,4}-[a-z]{3,4}"#, options: .regularExpression) != nil {
+            if host == "meet.google.com", u.range(of: #"^/[a-z]{3,4}-[a-z]{3,4}-[a-z]{3,4}"#, options: .regularExpression) != nil {
                 offer(1, Meeting(app: "Google Meet", title: clean(title, strip: ["Meet - ", "Meet – ", "Google Meet"])))
-            } else if u.contains("zoom.us/wc") || u.contains("zoom.us/j/") || u.contains("app.zoom.us") {
+            } else if (host == "zoom.us" || host.hasSuffix(".zoom.us")), u.hasPrefix("/wc") || u.hasPrefix("/j/") || host == "app.zoom.us" {
                 offer(2, Meeting(app: "Zoom", title: clean(title, strip: ["- Zoom", "Zoom"])))
-            } else if u.contains("teams.microsoft.com") || u.contains("teams.live.com") || u.contains("teams.cloud.microsoft") {
+            } else if ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"].contains(host) {
                 let t = clean(title, strip: ["| Microsoft Teams", "Microsoft Teams"])
                 let first = (t ?? "").lowercased().components(separatedBy: CharacterSet(charactersIn: " |")).first ?? ""
                 let looksLikeCall = t != nil && !teamsIdle.contains(first)
                 offer(looksLikeCall ? 3 : 5, Meeting(app: "Teams", title: looksLikeCall ? t : nil))
-            } else if u.contains("app.slack.com") && title.lowercased().contains("huddle") {
+            } else if host == "app.slack.com" && title.lowercased().contains("huddle") {
                 offer(4, Meeting(app: "Slack", title: clean(title, strip: ["- Slack"])))
-            } else if u.contains("webex.com") {
+            } else if host == "webex.com" || host.hasSuffix(".webex.com") {
                 offer(4, Meeting(app: "Webex", title: clean(title, strip: ["Webex"])))
             }
         }
@@ -141,5 +149,179 @@ enum BrowserTabs {
             return nil
         }
         return t
+    }
+}
+
+/// Output activity alone is ambiguous (music, alerts, video). Look only for controls
+/// that belong to a joined meeting. Never retain titles, tab URLs or participant text.
+enum MeetingControls {
+    static func joined(_ text: String, browser: Bool) -> Bool {
+        let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["leave call", "end call", "leave meeting", "end meeting", "leave huddle",
+                "end huddle", "hang up", "disconnect from voice"].contains {
+            t == $0 || t.hasPrefix($0 + " (") || t.hasPrefix($0 + ",") || t.hasPrefix($0 + " ⌘")
+        } || (!browser && ["leave", "hangup"].contains(t))
+    }
+
+    struct State {
+        var live = false
+        var sharing = false
+
+        mutating func inspect(_ text: String, browser: Bool) {
+            let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            if ["stop sharing", "stop share", "stop presenting", "stop screen sharing"].contains(where: t.hasPrefix) {
+                sharing = true
+            }
+            if MeetingControls.joined(text, browser: browser) { live = true }
+        }
+    }
+
+    static func scan(pid: pid_t, browser: Bool, prepare: Bool) -> State {
+        var result = State()
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        if prepare {
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+        func value(_ node: AXUIElement, _ attr: String) -> AnyObject? {
+            var result: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, attr as CFString, &result) == .success else { return nil }
+            return result
+        }
+        let deadline = Date().addingTimeInterval(0.8)
+        var stack = (value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).filter { window in
+            guard browser else { return true }
+            let title = (value(window, kAXTitleAttribute) as? String ?? "").lowercased()
+            return ["meet", "zoom", "teams", "huddle", "webex", "sharing"].contains(where: title.contains)
+        }.reversed().map { $0 }
+        var remaining = 3000
+        while let node = stack.popLast(), remaining > 0, Date() < deadline {
+            remaining -= 1
+            let role = value(node, kAXRoleAttribute) as? String
+            if role == kAXButtonRole || role == "AXMenuButton" {
+                for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
+                    if let s = value(node, attr) as? String { result.inspect(s, browser: browser) }
+                    if result.live && result.sharing { return result }
+                }
+            } else if role != "AXTextArea", role != "AXTextField",
+                      let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                stack.append(contentsOf: children.prefix(remaining))
+            }
+        }
+        return result
+    }
+}
+
+/// Core Audio remains the cheap two-second signal. A fully muted join
+/// without any I/O gets a fallback sweep once a minute.
+struct ScanSchedule {
+    enum Scope: Equatable {
+        case all
+        case only(Set<String>)
+
+        func includes(_ name: String) -> Bool {
+            switch self {
+            case .all: return true
+            case .only(let names): return names.contains(name)
+            }
+        }
+    }
+    private var nextSweep = Date.distantPast
+
+    mutating func due(now: Date, active: Set<String>, recording: String?, question: Bool) -> Scope? {
+        if question || now >= nextSweep {
+            nextSweep = now.addingTimeInterval(60)
+            return .all
+        }
+        var names = active
+        if let recording { names.insert(recording) }
+        return names.isEmpty ? nil : .only(names)
+    }
+}
+
+/// A targeted scan cannot say whether a different, silent call ended.
+/// Only fresh matches count as evidence. Older matches can suppress a
+/// repeat question until the next sweep checks that app again.
+struct MeetingCache {
+    private var matches: [(caller: CallCandidate, checked: Date)] = []
+    var hasMatch: Bool { !matches.isEmpty }
+
+    mutating func update(_ scope: ScanSchedule.Scope, found: [CallCandidate], now: Date) {
+        matches.removeAll { scope.includes($0.caller.name) }
+        matches += found.map { ($0, now) }
+    }
+
+    func recent(_ now: Date) -> [CallCandidate] {
+        matches.compactMap { now.timeIntervalSince($0.checked) < 12 ? $0.caller : nil }
+    }
+}
+
+/// Main-queue snapshot. Slow Accessibility clients cannot block capture or Stop.
+final class CallMonitor {
+    private var checking = false
+    private var schedule = ScanSchedule()
+    private var prepared = Set<pid_t>()
+    private var sharing = false
+    private(set) var lastSweep = Date.distantPast
+    // Before presenting either question, first check for screen-share controls.
+    var hidePanels: Bool { sharing || (Participants.trusted && Date().timeIntervalSince(lastSweep) > 8) }
+    private var controls = MeetingCache()
+    var lastScanFoundCall: Bool { controls.hasMatch }
+    private(set) var audio: [AudioProc] = []
+
+    static func combine(inputs: [CallCandidate], joined: [CallCandidate]) -> [CallCandidate] {
+        var seen = Set<String>()
+        return (joined + inputs).filter { seen.insert($0.name).inserted }
+    }
+
+    func poll(recording: String? = nil, question: Bool = false) -> [CallCandidate] {
+        audio = CA.snapshot()
+        let inputs = CallDetector.activeCallers(audio)
+        guard Participants.trusted else { sharing = false; controls = MeetingCache(); return inputs }
+        let now = Date()
+        let active = Set(audio.filter { $0.input || $0.output }.compactMap { CallApps.classify($0)?.name })
+        if !checking, let scope = schedule.due(now: now, active: active, recording: recording, question: question) {
+            let running = NSWorkspace.shared.runningApplications
+            prepared.formIntersection(running.map(\.processIdentifier))
+            let apps = running.compactMap { app -> (pid_t, CallCandidate, Bool)? in
+                guard app.activationPolicy == .regular, let id = app.bundleIdentifier,
+                      let c = CallApps.classify(AudioProc(object: 0, pid: app.processIdentifier,
+                                                         bundleID: id, input: false, output: false)),
+                      scope.includes(c.name) else { return nil }
+                let pid = app.processIdentifier
+                return (pid, c, prepared.insert(pid).inserted)
+            }
+            checking = true
+            DispatchQueue.global(qos: .utility).async {
+                let states = apps.map { pid, c, prepare in
+                    (c, MeetingControls.scan(pid: pid, browser: c.isBrowser, prepare: prepare))
+                }
+                let found = states.compactMap { c, state in state.live ? c : nil }
+                let sharing = states.contains { $0.1.sharing }
+                DispatchQueue.main.async {
+                    self.controls.update(scope, found: found, now: Date())
+                    if scope == .all {
+                        self.lastSweep = now
+                        self.sharing = sharing
+                    } else if sharing { self.sharing = true }
+                    self.checking = false
+                }
+            }
+        }
+        return Self.combine(inputs: inputs, joined: controls.recent(now))
+    }
+}
+
+/// A browser or native call can have several audio helpers. Never infer
+/// sound from an output flag or the mixed track. Another player could
+/// start and stop between polls without ever appearing in a snapshot.
+struct CallerPlayback {
+    let objects: [AudioObjectID]
+    let playing: Bool
+
+    init(_ snapshot: [AudioProc], caller: String?) {
+        let matches = snapshot.filter { caller != nil && CallApps.classify($0)?.name == caller }
+        objects = matches.map(\.object).sorted()
+        playing = matches.contains(where: \.output)
     }
 }

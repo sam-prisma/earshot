@@ -61,7 +61,9 @@ if $update && ! "$3/Contents/MacOS/Earshot" --update-idle; then
   exit 1
 fi
 launchctl bootout "$domain/$label.reminder" 2>/dev/null || true
-if ! $update; then
+# The web installer requires a manual quit. If a recorder opened during
+# compilation, let the existing wait and abort path leave it running.
+if ! $update && [[ ${EARSHOT_REQUIRE_QUIT:-0} != 1 ]]; then
   pkill -u "$(id -u)" -x Earshot 2>/dev/null || true
 fi
 for _ in $(seq 1 50); do pgrep -u "$(id -u)" -x Earshot >/dev/null || break; sleep 0.2; done

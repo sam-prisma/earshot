@@ -18,19 +18,8 @@ enum Permissions {
         }
         report.append("speech recognition: \(speech == .authorized ? "allowed" : "status \(speech.rawValue)")")
 
-        // Starting a tap shows the "System Audio Recording" prompt the first time.
-        let probe = SystemAudioCapture { _, _ in }
-        do {
-            try probe.start()
-            try? await Task.sleep(for: .seconds(1.5))
-            probe.stop()
-            report.append("call audio tap: started (\(probe.callbacks) callbacks)")
-        } catch {
-            report.append("call audio tap: FAILED \(error.localizedDescription)")
-        }
-
-        let tabs = await MainActor.run { BrowserTabs.chromeTabs() }
-        report.append("chrome tab titles: \(tabs.isEmpty ? "none read (Chrome closed or not allowed)" : "ok, \(tabs.count) tabs")")
+        // Opening even a throwaway process tap would listen before the person agrees.
+        report.append("call audio and browser titles: requested when you record")
 
         if !Participants.trusted { await MainActor.run { Participants.requestAccess() } }
         report.append("participant names (Accessibility): \(Participants.trusted ? "allowed" : "not allowed yet, see System Settings > Privacy & Security > Accessibility")")
@@ -43,13 +32,13 @@ enum Permissions {
                 report.append("Parakeet speech model: ready")
             }
         } catch {
-            report.append("speech model: FAILED \(error.localizedDescription)")
+            report.append("speech model: FAILED code \((error as NSError).code)")
         }
         do {
             try await Diarizer.prepare()
             report.append("speaker separation models: ready")
         } catch {
-            report.append("speaker separation models: FAILED \(error.localizedDescription) (transcripts fall back to one Them speaker)")
+            report.append("speaker separation models: FAILED code \((error as NSError).code) (transcripts fall back to one Them speaker)")
         }
         let notes = NotesProvider.current
         report.append("notes: \(notes.modelLabel)\(notes.problem.map { ", NOT READY: \($0)" } ?? ", ready")")

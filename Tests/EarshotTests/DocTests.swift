@@ -2,6 +2,9 @@ import Foundation
 import Testing
 @testable import Earshot
 
+@Suite(.serialized) struct ScratchCalls {}
+
+extension ScratchCalls {
 @Test func docsOnlyOnRequest() async throws {
     let suite = "EarshotTests." + UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
@@ -73,6 +76,11 @@ import Testing
     #expect(published.isEmpty)
     print("PASS legacy notesDoc=true: new call, old failure, retry, recovery, maintenance, Redo Notes produced 0 Docs")
 
+    // An older failure may already have made a page. Do not repeat it even on click.
+    await pipeline.requestDoc(id: id)
+    #expect(published.isEmpty)
+    meta.notesDoc = nil
+    meta.notesDocAttempts = nil
     // A notification can be clicked while this same call is back in the queue for notes.
     meta.save(folder)
     let rewrite = await pipeline.enqueue(folder)
@@ -93,7 +101,30 @@ import Testing
     #expect(file.link == link)
     let text = try String(contentsOf: file.file, encoding: .utf8)
     #expect(NotesDoc.link(in: text) == link)
-    #expect(text.contains("**Shareable notes:** " + link))
+    #expect(text.contains("**Claude page:** " + link))
+    let oldLabel = text.replacingOccurrences(of: "**Claude page:**", with: "**Shareable notes:**")
+    let restamped = NotesDoc.withLinkLine(oldLabel, link)
+    #expect(!restamped.contains("**Shareable notes:**"))
+    #expect(restamped.components(separatedBy: "**Claude page:**").count == 2)
     #expect(text.contains("Transcript sentinel"))
+    let page = try NotesPage.load(file.file)
+    let separate = try String(contentsOf: Paths.notes.appendingPathComponent(page.filename), encoding: .utf8)
+    #expect(separate.contains("Lunch at noon"))
+    #expect(!separate.contains("Transcript sentinel"))
+    #expect(text.contains(Notes.startMarker))
+    #expect(text.contains("Lunch at noon"))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: Paths.notes.path).count == 1)
+    let retryURL = Paths.transcripts.appendingPathComponent("retry.md")
+    var retry = page
+    retry.meta.id = "retry-call"
+    retry.meta.title = nil
+    retry.notes = nil
+    try retry.save(retryURL)
+    let placeholder = Paths.notes.appendingPathComponent(retry.filename)
+    retry.notes = page.notes
+    try retry.save(retryURL)
+    #expect(!FileManager.default.fileExists(atPath: placeholder.path))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: Paths.notes.path).count == 2)
     print("PASS explicit request: 1 stub Doc, notes only, duplicate clicks ignored, link preserved after Redo")
+}
 }

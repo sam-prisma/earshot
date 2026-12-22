@@ -12,6 +12,22 @@ func onMain<T>(_ body: () throws -> T) rethrows -> T {
 /// Seconds for a mach host time.
 func hostSeconds(_ host: UInt64) -> Double { AVAudioTime.seconds(forHostTime: host) }
 
+struct TrackActivity {
+    var buffer: Date?
+    var signal: Date?
+    var audible: Date?
+
+    mutating func observe(peak: Float, at time: Date) {
+        buffer = time
+        if peak > 0 { signal = time }
+        if peak > 0.01 { audible = time }
+    }
+
+    func silentInput(since start: Date, now: Date) -> Bool {
+        now.timeIntervalSince(signal ?? start) >= 5
+    }
+}
+
 // MARK: - TrackWriter
 
 /// Writes one track (your mic, or the call audio) as 16 kHz mono 16-bit CAF.
@@ -28,10 +44,18 @@ final class TrackWriter {
     private var converter: AVAudioConverter?
     private var converterInput: AVAudioFormat?
     private var framesWritten: AVAudioFramePosition = 0
+    private var activity = TrackActivity()
+    var recent: TrackActivity { q.sync { activity } }
     private var peak: Float = 0
     private var loggedError = false
 
-    init(url: URL, startHost: UInt64) throws {
+    // Hold undecided audio in memory only. The writer queue owns the limit,
+    // the pending frames and the file, including across device changes.
+    private var limit: AVAudioFramePosition = .max
+    private var held: [(position: AVAudioFramePosition, buffer: AVAudioPCMBuffer)] = []
+
+    init(url: URL, startHost: UInt64, allowSeconds: Double? = nil) throws {
+        if let allowSeconds { limit = AVAudioFramePosition(max(0, allowSeconds) * Self.sampleRate) }
         self.url = url
         self.startHost = startHost
         self.q = DispatchQueue(label: "earshot.writer.\(url.lastPathComponent)", qos: .userInitiated)
@@ -58,15 +82,42 @@ final class TrackWriter {
         q.async { self.write(copy, at: startSec) }
     }
 
+    /// The deadline only moves forward. A nil limit authorizes the entire recording.
+    func allow(through seconds: Double?) {
+        q.sync {
+            let next = seconds.map { AVAudioFramePosition(max(0, $0) * Self.sampleRate) } ?? .max
+            guard next > limit else { return }
+            limit = next
+            drain(final: false)
+        }
+    }
+
+    private func drain(final: Bool) {
+        var consumed = 0
+        for (position, buf) in held {
+            let available = limit - max(position, framesWritten)
+            guard available > 0 else { break }
+            if AVAudioFramePosition(buf.frameLength) > available {
+                guard final else { break }
+                buf.frameLength = AVAudioFrameCount(available)
+            }
+            commit(buf, at: position)
+            consumed += 1
+        }
+        if final { held.removeAll() }
+        else if consumed > 0 { held.removeFirst(consumed) }
+    }
+
     func close() {
         q.sync {
+            drain(final: true)
             file?.close()
             file = nil
         }
     }
 
     private func write(_ buf: AVAudioPCMBuffer, at startSec: Double) {
-        guard let file else { return }
+        guard file != nil else { return }
         if converterInput != buf.format {
             converter = AVAudioConverter(from: buf.format, to: Self.outFormat)
             converterInput = buf.format
@@ -86,17 +137,29 @@ final class TrackWriter {
         if let err { logOnce("convert error: \(err)"); return }
 
         let expected = AVAudioFramePosition(max(0, startSec) * Self.sampleRate)
+        if let ch = out.floatChannelData?[0] {
+            var level: Float = 0
+            for i in 0..<Int(out.frameLength) { level = max(level, abs(ch[i])) }
+            peak = max(peak, level)
+            activity.observe(peak: level, at: Date())
+        }
+        if !held.isEmpty || max(expected, framesWritten) + AVAudioFramePosition(out.frameLength) > limit {
+            if out.frameLength > 0, let compact = Self.copy(out) { held.append((expected, compact)) }
+            return
+        }
+        commit(out, at: expected)
+    }
+
+    private func commit(_ out: AVAudioPCMBuffer, at expected: AVAudioFramePosition) {
+        guard let file else { return }
         if expected - framesWritten > AVAudioFramePosition(Self.sampleRate * 0.25) {
             writeSilence(frames: expected - framesWritten, to: file)
-        }
-        if let ch = out.floatChannelData?[0] {
-            for i in 0..<Int(out.frameLength) { peak = max(peak, abs(ch[i])) }
         }
         do {
             try file.write(from: out)
             framesWritten += AVAudioFramePosition(out.frameLength)
         } catch {
-            logOnce("write error: \(error)")
+            logOnce("write error: code \((error as NSError).code)")
         }
     }
 
@@ -141,6 +204,7 @@ final class MicCapture {
     private let engine = AVAudioEngine()
     private let onBuffer: (AVAudioPCMBuffer, UInt64) -> Void
     private var observer: NSObjectProtocol?
+    private var tappedInput: AVAudioInputNode?
     private var stopped = false
 
     init(onBuffer: @escaping (AVAudioPCMBuffer, UInt64) -> Void) {
@@ -149,24 +213,28 @@ final class MicCapture {
 
     func start() throws {
         try onMain {
-            try installAndStart()
+            do { try installAndStart() } catch { stop(); throw error }
             observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
                                                               object: engine, queue: .main) { [weak self] _ in
                 guard let self, !self.stopped else { return }
                 Log.info("mic device changed, restarting mic capture")
                 self.engine.stop()
-                do { try self.installAndStart() } catch { Log.info("mic restart failed: \(error)") }
+                do { try self.installAndStart() } catch { Log.info("mic restart failed: code \((error as NSError).code)") }
             }
         }
     }
 
     private func installAndStart() throws {
+        guard let device = CA.u32(CA.system, kAudioHardwarePropertyDefaultInputDevice), device != kAudioObjectUnknown else {
+            throw NSError(domain: "Earshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "no input device"])
+        }
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
             throw NSError(domain: "Earshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "no input device"])
         }
-        input.removeTap(onBus: 0)
+        tappedInput?.removeTap(onBus: 0)
+        tappedInput = input
         input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, when in
             self?.onBuffer(buf, when.isHostTimeValid ? when.hostTime : 0)
         }
@@ -179,7 +247,8 @@ final class MicCapture {
             stopped = true
             if let observer { NotificationCenter.default.removeObserver(observer) }
             observer = nil
-            engine.inputNode.removeTap(onBus: 0)
+            tappedInput?.removeTap(onBus: 0)
+            tappedInput = nil
             engine.stop()
         }
     }
@@ -192,6 +261,7 @@ final class MicCapture {
 final class SystemAudioCapture {
     enum Target {
         case everythingExceptMe(muted: Bool = false)   // muted only in the self-test
+        case caller([AudioObjectID])
         case process(AudioObjectID, muted: Bool)       // self-test: tap one process so nothing plays out loud
     }
 
@@ -201,6 +271,7 @@ final class SystemAudioCapture {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    var running: Bool { procID != nil }
     private var outputListener: AudioObjectPropertyListenerBlock?
     private var stopped = false
     private let counterLock = NSLock()
@@ -216,14 +287,15 @@ final class SystemAudioCapture {
         try onMain {
             stopped = false
             try build()
-            if case .everythingExceptMe = target {
+            if case .process = target { return }
+            do {
                 var a = CA.addr(kAudioHardwarePropertyDefaultOutputDevice)
                 let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                     // Delivered on the main queue, same as start/stop, so no interleaving.
                     guard let self, !self.stopped else { return }
                     Log.info("output device changed, rebuilding call audio capture")
                     self.teardown()
-                    do { try self.build() } catch { Log.info("rebuild failed: \(error)") }
+                    do { try self.build() } catch { Log.info("rebuild failed: code \((error as NSError).code)") }
                 }
                 outputListener = block
                 AudioObjectAddPropertyListenerBlock(CA.system, &a, DispatchQueue.main, block)
@@ -254,6 +326,9 @@ final class SystemAudioCapture {
             let me = CA.processObject(pid: getpid()).map { [$0] } ?? []
             desc = CATapDescription(stereoGlobalTapButExcludeProcesses: me)
             desc.muteBehavior = muted ? .muted : .unmuted
+        case .caller(let objects):
+            desc = CATapDescription(stereoMixdownOfProcesses: objects)
+            desc.muteBehavior = .unmuted
         case .process(let obj, let muted):
             desc = CATapDescription(stereoMixdownOfProcesses: [obj])
             desc.muteBehavior = muted ? .muted : .unmuted
@@ -337,5 +412,49 @@ final class SystemAudioCapture {
         procID = nil
         aggID = AudioObjectID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)
+    }
+}
+
+/// The global recording tap cannot tell a quiet meeting from another app
+/// playing music. This separate level meter never writes or copies audio.
+final class CallerMeter {
+    private var tap: SystemAudioCapture?
+    private var ids: [AudioObjectID] = []
+    private let lock = NSLock()
+    private var sound: Date?
+    var lastSound: Date? { lock.withLock { sound } }
+
+    func follow(_ objects: [AudioObjectID]) {
+        guard objects != ids || (!objects.isEmpty && tap?.running != true) else { return }
+        stop()
+        ids = objects
+        guard !objects.isEmpty else { return }
+        let next = SystemAudioCapture(target: .caller(objects)) { [weak self] buffer, _ in
+            self?.observe(buffer, at: Date())
+        }
+        do { try next.start(); tap = next }
+        catch { Log.info("caller level unavailable: code \((error as NSError).code)") }
+    }
+
+    func observe(_ buffer: AVAudioPCMBuffer, at now: Date) {
+        guard Self.audible(buffer) else { return }
+        lock.withLock { sound = now }
+    }
+
+    static func audible(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let data = buffer.floatChannelData else { return false }
+        let channels = Int(buffer.format.channelCount)
+        let frames = Int(buffer.frameLength)
+        for c in 0..<(buffer.format.isInterleaved ? 1 : channels) {
+            let samples = UnsafeBufferPointer(start: data[c], count: buffer.format.isInterleaved ? frames * channels : frames)
+            if samples.contains(where: { abs($0) > 0.01 }) { return true }
+        }
+        return false
+    }
+
+    func stop() {
+        tap?.stop()
+        tap = nil
+        ids = []
     }
 }

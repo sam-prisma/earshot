@@ -30,6 +30,10 @@ enum Participants {
         return apps.first
     }
 
+    static func canSample(isBrowser: Bool, insidePage: Bool, role: String) -> Bool {
+        (!isBrowser || insidePage) && !["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"].contains(role)
+    }
+
     /// One pass over the app's windows. Runs off the main thread; capped in nodes and time.
     static func sample(pid: pid_t, isBrowser: Bool) -> Set<String> {
         guard trusted else { return [] }
@@ -48,22 +52,24 @@ enum Participants {
             }
         }
         var found = Set<String>()
-        var queue: [(AXUIElement, Int)] = windows.prefix(4).map { ($0, 0) }
+        var queue: [(AXUIElement, Int, Bool)] = windows.prefix(4).map { ($0, 0, false) }
         var visited = 0
         let deadline = Date().addingTimeInterval(4)
         let attrs = [kAXChildrenAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXRoleAttribute] as CFArray
         while !queue.isEmpty, visited < 8000, Date() < deadline {
-            let (el, depth) = queue.removeFirst()
+            let (el, depth, insidePage) = queue.removeFirst()
             visited += 1
             var values: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(el, attrs, [], &values) == .success,
                   let v = values as? [Any], v.count == 5 else { continue }
             let role = v[4] as? String ?? ""
             if role == (kAXMenuBarRole as String) || role == "AXTextArea" || role == "AXWebArea" && depth > 30 { continue }
-            for text in [v[1], v[2], v[3]].compactMap({ $0 as? String }) {
-                if let n = personName(text) { found.insert(n) }
+            if canSample(isBrowser: isBrowser, insidePage: insidePage, role: role) {
+                for text in [v[1], v[2], v[3]].compactMap({ $0 as? String }) {
+                    if let n = personName(text) { found.insert(n) }
+                }
             }
-            if depth < 40, let kids = v[0] as? [AXUIElement] { queue.append(contentsOf: kids.map { ($0, depth + 1) }) }
+            if depth < 40, let kids = v[0] as? [AXUIElement] { queue.append(contentsOf: kids.map { ($0, depth + 1, insidePage || role == "AXWebArea") }) }
         }
         return found
     }
@@ -74,6 +80,7 @@ enum Participants {
     }
 
     private static let uiWords: Set<String> = [
+        "bold", "emoji", "huddles", "saved", "starred", "to-dos", "italic", "underline", "strikethrough",
         "mute", "unmute", "muted", "microphone", "mic", "camera", "video", "audio", "share", "sharing", "screen",
         "chat", "people", "participants", "participant", "leave", "end", "more", "reactions", "react", "raise",
         "hand", "settings", "apps", "activity", "calendar", "calls", "call", "files", "teams", "meeting", "meet",
@@ -93,6 +100,26 @@ enum Participants {
         "problem", "devices", "device", "speakers", "headphones", "noise", "suppression", "spotlight", "lock",
         "transcript", "transcription", "live", "beta", "new", "premium", "upgrade", "free", "trial", "app",
     ]
+
+    /// A first name is enough to suppress exactly one longer owner spelling.
+    /// A second possible match keeps both people visible.
+    static func others(_ names: [String], owner: String, context: [String] = []) -> [String] {
+        let me = owner.trimmingCharacters(in: .whitespaces).lowercased()
+        let longer = Set((names + context).map { $0.lowercased() }.filter { $0.hasPrefix(me + " ") })
+        let alias = !me.contains(" ") && longer.count == 1 ? longer.first : nil
+        var seen = Set<String>()
+        return names.filter {
+            let key = $0.lowercased()
+            return !key.isEmpty && key != me && key != alias && !uiWords.contains(key) && seen.insert(key).inserted
+        }
+    }
+
+    static func suggestions(_ roster: [String: Int]?, owner: String, context: [String] = []) -> [String] {
+        let names = (roster ?? [:]).sorted { a, b in
+            a.value == b.value ? a.key < b.key : a.value > b.value
+        }.compactMap { personName($0.key) }
+        return others(names, owner: owner, context: context)
+    }
 
     /// "Maya Chen", "Maya Chen (Guest)", "Theo Park, muted" -> the name; anything else -> nil.
     static func personName(_ raw: String) -> String? {

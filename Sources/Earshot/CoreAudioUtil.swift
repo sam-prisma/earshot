@@ -81,3 +81,18 @@ enum CA {
         string(dev, kAudioDevicePropertyDeviceUID)
     }
 }
+
+extension CA {
+    /// Read only. Some USB devices expose neither control, so also inspect the actual samples.
+    static var inputOff: Bool {
+        guard let device = u32(system, kAudioHardwarePropertyDefaultInputDevice), device != kAudioObjectUnknown else { return true }
+        var size: UInt32 = 4
+        var mute: UInt32 = 0
+        var a = addr(kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput)
+        if AudioObjectGetPropertyData(device, &a, 0, nil, &size, &mute) == noErr, mute != 0 { return true }
+        a = addr(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeInput)
+        var gain: Float32 = 1
+        size = 4
+        return AudioObjectGetPropertyData(device, &a, 0, nil, &size, &gain) == noErr && gain == 0
+    }
+}

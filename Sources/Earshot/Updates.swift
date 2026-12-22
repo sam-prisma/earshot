@@ -29,11 +29,11 @@ final class Updates: ObservableObject {
     static let shared = Updates()
     static let build = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
     static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-    // Build 8 can still be confirming this launch. Keep its worker and its
+    // The previous build can still be confirming this launch. Keep its worker and its
     // state files separate so the first public check cannot interrupt it.
     private let directory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Earshot/Updates/public")
-    private var job: String { (Bundle.main.bundleIdentifier ?? "Earshot") + ".updater.public" }
+        .appendingPathComponent("Library/Application Support/Earshot/Updates/graymade")
+    private var job: String { (Bundle.main.bundleIdentifier ?? "Earshot") + ".updater.graymade" }
     @Published private(set) var offer: UpdateOffer?
     @Published private(set) var state = ""
     @Published private(set) var waiting = false
@@ -60,14 +60,14 @@ final class Updates: ObservableObject {
         }
     }
 
-    /// Build 8 approvals and notification IDs apply only to its original source.
+    /// Previous approvals and notification IDs apply only to its original source.
     static func migrateUpdateState(in defaults: UserDefaults) -> [String] {
-        guard !defaults.bool(forKey: "usesPublicUpdates") else { return [] }
+        guard !defaults.bool(forKey: "usesGraymadeUpdates") else { return [] }
         let build = defaults.integer(forKey: "notifiedBuild")
         for key in ["queuedUpdateRevision", "installInProgress", "notifiedBuild", "lastUpdateCheck"] {
             defaults.removeObject(forKey: key)
         }
-        defaults.set(true, forKey: "usesPublicUpdates")
+        defaults.set(true, forKey: "usesGraymadeUpdates")
         return ["update-\(build)", "update-failed"]
     }
 

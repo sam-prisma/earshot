@@ -33,7 +33,7 @@ enum Profile {
     }
 
     static var defaultName: String {
-        NSFullUserName().split(separator: " ").first.map(String.init) ?? "Me"
+        "Me"
     }
 
     static func ensureFile() {

@@ -14,7 +14,24 @@ struct SessionMeta: Codable {
     var transcript: String?    // file name in Transcripts/
     var attempts: Int?         // transcription attempts, for retries
     var notes: String?         // nil/pending, done, failed, off
+    var notesDestination: String?
+    var localNotesOnly: Bool?
+
+    mutating func rememberNotesChoice() {
+        let provider = NotesProvider.current
+        notesDestination = provider.destination
+        localNotesOnly = provider == .local
+        notes = Settings.notesEnabled ? nil : "off"
+    }
+
+    var allowsNotes: Bool {
+        let provider = NotesProvider.current
+        guard Settings.notesEnabled, notes != "off" else { return false }
+        if provider == .local { return true }
+        return localNotesOnly != true && notesDestination != "unconfigured" && notesDestination == provider.destination
+    }
     var notesAttempts: Int?
+    var invited: [String]?              // Calendar choices only, never evidence of attendance
     var roster: [String: Int]?           // names seen in the call window -> how many samples showed them
     var speakerNames: [String: String]?  // "Speaker 2" -> "Maya", from the notes model
     var notesDoc: String?      // shareable Claude Doc: nil, done, failed or mismatch (link lives in the transcript)
@@ -24,7 +41,10 @@ struct SessionMeta: Codable {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("session.json")) else { return nil }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
-        return try? dec.decode(SessionMeta.self, from: data)
+        guard let meta = try? dec.decode(SessionMeta.self, from: data),
+              Paths.isLeaf(meta.id), meta.id == folder.lastPathComponent,
+              meta.transcript.map(Paths.isTranscript) ?? true else { return nil }
+        return meta
     }
 
     func save(_ folder: URL) {
@@ -47,12 +67,24 @@ final class Session {
     private var sys: SystemAudioCapture?
 
     var started: Date { meta.started }
-    var label: String { meta.title.map { "\(meta.app): \($0)" } ?? meta.app }
-    var isAuto: Bool { meta.auto }
+    private let calendarEnabled = CalendarNames.enabled
+    var meetingKey: String?
+    var calendarQuery: CalendarNames.Query? {
+        calendarEnabled && CalendarNames.enabled ? .init(started: started, meeting: meetingKey) : nil
+    }
+    let whenReady = WhenReady.current
+    let callerName: String?
+    private let meter = CallerMeter()
+    private var watch: RecordingWatch
+    var asking: Bool { watch.asking }
 
     init(app: String, title: String?, bundleID: String?, auto: Bool) throws {
+        callerName = bundleID == nil ? nil : (app.hasSuffix(" call") ? String(app.dropLast(5)) : app)
         Paths.ensure()
         let now = Date()
+        let grace = Settings.endGraceSeconds
+        watch = RecordingWatch(joined: callerName == nil ? nil : now, grace: grace)
+        let limit = callerName == nil ? nil : grace
         let startHost = mach_absolute_time()
         let id = Fmt.sessionID(now) + "-" + UUID().uuidString.prefix(4).lowercased()
         folder = Paths.audio.appendingPathComponent(id)
@@ -60,20 +92,72 @@ final class Session {
         meta = SessionMeta(id: id, app: app, title: title, bundleID: bundleID, auto: auto,
                            started: now, ended: nil, status: "recording", transcript: nil, attempts: nil, notes: nil, notesAttempts: nil,
                            roster: nil, speakerNames: nil)
+        meta.rememberNotesChoice()
         meta.save(folder)
-        me = try TrackWriter(url: folder.appendingPathComponent("me.caf"), startHost: startHost)
-        them = try TrackWriter(url: folder.appendingPathComponent("them.caf"), startHost: startHost)
+        me = try TrackWriter(url: folder.appendingPathComponent("me.caf"), startHost: startHost, allowSeconds: limit)
+        them = try TrackWriter(url: folder.appendingPathComponent("them.caf"), startHost: startHost, allowSeconds: limit)
 
-        let micCap = MicCapture { [me] buf, t in me.append(buf, hostTime: t) }
-        do { try micCap.start(); mic = micCap } catch { Log.info("mic capture failed: \(error)") }
-
-        let sysCap = SystemAudioCapture { [them] buf, t in them.append(buf, hostTime: t) }
-        do { try sysCap.start(); sys = sysCap } catch { Log.info("call audio capture failed: \(error)") }
-
+        recoverTracks(now: now)
         if mic == nil && sys == nil {
             throw NSError(domain: "Earshot", code: 2, userInfo: [NSLocalizedDescriptionKey: "no audio source could start"])
         }
-        Log.info("recording started \(id) app=\(app) title=\(title ?? "-") auto=\(auto) mic=\(mic != nil) callAudio=\(sys != nil)")
+        Log.info("recording started \(id) auto=\(auto) mic=\(mic != nil) callAudio=\(sys != nil)")
+    }
+
+    private var lastMicAttempt = Date.distantPast
+    private var lastTapAttempt = Date.distantPast
+    var micOff: Bool { mic == nil || CA.inputOff || me.recent.silentInput(since: started, now: Date()) }
+    var callUnavailable: Bool { sys?.running != true }
+    private var outputSince: Date?
+
+    func check(now: Date, callers: [CallCandidate], audio: [AudioProc]) -> RecordingWatch.Action {
+        let live = callers.contains { callerName == nil || $0.name == callerName }
+        let playback = CallerPlayback(audio, caller: callerName)
+        recoverTracks(now: now, callerPlaying: playback.playing)
+        // When a joined meeting is visible its controls already protect it.
+        // Use a process-only meter during dropouts, including a long mute.
+        meter.follow(!live && watch.cutoff != nil ? playback.objects : [])
+        let mixed = them.recent.audible
+        let decision = watch.step(now: now, live: live, audible: max(me.recent.audible ?? started, mixed ?? started),
+                                  callerSound: meter.lastSound)
+        admit()
+        return decision
+    }
+
+    func keepRecording() {
+        watch.keep(Date())
+        meter.stop()
+        admit()
+    }
+
+    private func admit() {
+        let seconds = watch.cutoff?.timeIntervalSince(started)
+        me.allow(through: seconds)
+        them.allow(through: seconds)
+    }
+
+    /// Retry independently. A device can disappear for several seconds during a route change.
+    /// The global tap normally has no callbacks while nothing plays.
+    private func recoverTracks(now: Date, callerPlaying: Bool = false) {
+        let call = them.recent
+        if callerPlaying {
+            if outputSince == nil { outputSince = now }
+        } else { outputSince = nil }
+        let stalled = outputSince.map { now.timeIntervalSince(max($0, call.buffer ?? started, lastTapAttempt)) >= 15 } ?? false
+        if now.timeIntervalSince(max(me.recent.buffer ?? .distantPast, lastMicAttempt)) >= 8 {
+            lastMicAttempt = now
+            mic?.stop()
+            mic = nil
+            let cap = MicCapture { [me] buf, t in me.append(buf, hostTime: t) }
+            do { try cap.start(); mic = cap } catch { Log.info("mic capture failed: code \((error as NSError).code)") }
+        }
+        if callUnavailable || stalled, now.timeIntervalSince(lastTapAttempt) >= 8 {
+            lastTapAttempt = now
+            sys?.stop()
+            sys = nil
+            let cap = SystemAudioCapture { [them] buf, t in them.append(buf, hostTime: t) }
+            do { try cap.start(); sys = cap } catch { Log.info("call audio capture failed: code \((error as NSError).code)") }
+        }
     }
 
     func updateTitle(app: String, title: String?) {
@@ -103,9 +187,14 @@ final class Session {
     func stop() -> URL {
         mic?.stop()
         sys?.stop()
+        meter.stop()
+        let now = Date()
+        // Include any caller samples received since the last timer tick.
+        _ = watch.step(now: now, live: false, audible: now, callerSound: meter.lastSound)
+        admit()
         me.close()
         them.close()
-        meta.ended = Date()
+        meta.ended = min(now, watch.cutoff ?? now)
         meta.status = "recorded"
         meta.save(folder)
         Log.info("recording stopped \(meta.id) me=\(String(format: "%.0f", me.seconds))s peak=\(String(format: "%.3f", me.peakLevel)) them=\(String(format: "%.0f", them.seconds))s peak=\(String(format: "%.3f", them.peakLevel))")

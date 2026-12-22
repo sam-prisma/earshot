@@ -3,12 +3,11 @@
 set -euo pipefail
 umask 077
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
-origin=https://github.com/sam-prisma/earshot
-# Match only the cache created by build 8 without publishing the old private address.
-legacy_digest=903668a8c95143ed3555326b5fd5159e323872713e46e36124579a42bdd9b5d3
+origin=https://github.com/graymade/earshot
+previous_origin=https://github.com/sam-prisma/earshot
 root="$HOME/Library/Application Support/Earshot/Updates"
 repo="$root/source.git"
-base="$root/public"
+base="$root/graymade"
 mode=$1
 previous=${4:-}
 mkdir -p "$base"
@@ -69,21 +68,24 @@ if [[ ! -e "$repo" && "$mode" == check ]]; then
 fi
 [[ ! -L "$repo" && -f "$repo/HEAD" && "$(git_repo rev-parse --is-bare-repository)" == true ]] || fail source
 cached=$(git_repo config --local --get-all remote.origin.url) || fail source
+# A move of the same public history. Never reset the old tip or accept a
+# changed remote during installation. Mark this cache only after a good fetch.
+migrating=false
 if [[ "$cached" != "$origin" ]]; then
-  digest=$(printf '%s' "${cached%.git}" | shasum -a 256 | awk '{print $1}')
-  [[ "$mode" == check && "$digest" == "$legacy_digest" ]] || fail source
-  # The new repository may start with a different history. Drop the old tip
-  # before switching so even an interrupted migration must fetch public main.
-  git_repo update-ref -d refs/heads/main
-  git_repo remote set-url origin "$origin"
+  [[ "$mode" == check && "${cached%.git}" == "$previous_origin" && ! -e "$repo/graymade-origin" ]] || fail source
+  migrating=true
 fi
-[[ "$(git_repo remote get-url origin)" == "$origin" ]] || fail source
+[[ "$(git_repo remote get-url origin)" == "$cached" ]] || fail source
+[[ "$(git_repo ls-remote --get-url "$origin")" == "$origin" ]] || fail source
 if [[ "$mode" == check ]]; then
   git_repo -c http.lowSpeedLimit=1 -c http.lowSpeedTime=20 \
     fetch -q --no-tags --no-recurse-submodules "$origin" refs/heads/main 2>/dev/null || fail unavailable
   rev=$(git_repo rev-parse --verify 'FETCH_HEAD^{commit}')
   old=$(git_repo rev-parse --verify refs/heads/main 2>/dev/null || true)
   if [[ -n "$old" ]]; then git_repo merge-base --is-ancestor "$old" "$rev" || fail history; fi
+  if $migrating; then git_repo remote set-url origin "$origin"; fi
+  [[ "$(git_repo remote get-url origin)" == "$origin" ]] || fail source
+  touch "$repo/graymade-origin"
   git_repo update-ref refs/heads/main "$rev" "$old"
   git_repo show "$rev:Resources/Info.plist" > "$work/info"
   number=$(plutil -extract CFBundleVersion raw "$work/info")

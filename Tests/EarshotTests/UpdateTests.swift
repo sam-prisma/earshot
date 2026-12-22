@@ -20,6 +20,7 @@ import Testing
     let suite = "UpdateTests." + UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(true, forKey: "usesPublicUpdates")
     defaults.set(false, forKey: "automaticUpdates")
     defaults.set(99, forKey: "notifiedBuild")
     defaults.set("previous", forKey: "queuedUpdateRevision")

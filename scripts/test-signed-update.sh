@@ -80,6 +80,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 root="$HOME/Library/Application Support/Earshot/Updates"
 export state="$root"
 if grep -q '^base="\$root/public"' "$script"; then state="$root/public"; fi
+if grep -q '^base="\$root/graymade"' "$script"; then state="$root/graymade"; fi
 mkdir -p "$state" "$tmp/release/scripts"
 cat > "$tmp/release/scripts/build.sh" <<'BUILD'
 set -eu

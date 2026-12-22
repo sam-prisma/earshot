@@ -9,6 +9,7 @@ struct Segment: Codable {
     var end: Double
     var text: String
     var speaker: String
+    var source: String?
 }
 
 /// On-device transcription. Parakeet by default (see Parakeet.swift); Apple's SpeechAnalyzer as the fallback
@@ -52,7 +53,7 @@ enum Transcriber {
             do {
                 return try await transcribeWithWords(samples: AudioConverter().resampleAudioFile(url), speaker: speaker)
             } catch {
-                Log.info("Parakeet failed, using Apple's engine for this track: \(error.localizedDescription)")
+                Log.info("Parakeet failed, using Apple's engine for this track: code \((error as NSError).code)")
             }
         }
         return try await appleWords(url: url, speaker: speaker)

@@ -5,6 +5,10 @@ import ServiceManagement
 @main
 enum EarshotMain {
     static func main() {
+        umask(0o077)
+        if CommandLine.arguments.dropFirst().first == "--authorize-page" {
+            PagePermission.respond(CommandLine.arguments)
+        }
         if CommandLine.arguments.contains("--update-idle") {
             exit(ProcessRole.recorder.otherPID == nil && CallDetector.activeCallers().isEmpty ? 0 : 1)
         }
@@ -13,12 +17,16 @@ enum EarshotMain {
             let role = observer ? ProcessRole.reminder : ProcessRole.recorder
             do {
                 guard try role.claim(wait: LoginAgent.launchedByAgent ? 5 : 0.5) else {
+                    // LaunchServices may start a fresh copy instead of sending a reopen event.
+                    if !observer, !LoginAgent.launchedByAgent, let recorder = role.otherApplication {
+                        SettingsReopen(defaults: Settings.d).forward(to: recorder)
+                    }
                     Log.info(observer ? "another reminder is running, quitting" : "another Earshot is running, quitting")
                     Log.flush()
                     exit(0)
                 }
             } catch {
-                Log.info("cannot claim process role: \(error)")
+                Log.info("cannot claim process role: code \((error as NSError).code)")
                 Log.flush()
                 exit(1)
             }
@@ -26,7 +34,7 @@ enum EarshotMain {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(observer || isUtility ? .accessory : .regular)
+        applyDockPreference()
         if !observer { app.mainMenu = mainMenu() }
         if !isUtility { Notify.shared.installDelegate() }
         app.run()
@@ -34,6 +42,12 @@ enum EarshotMain {
 
     static let isUtility = ["--selftest", "--holdmic", "--process", "--shoot-settings", "--learn-voice", "--transcribe"]
         .contains { CommandLine.arguments.contains($0) }
+
+    static func applyDockPreference() {
+        let show = !ReminderAgent.isObserver && !isUtility && Settings.showInDock
+        let policy: NSApplication.ActivationPolicy = show ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
 
     /// Minimal app menu so the menu bar reads "Earshot" when the app is active.
     static func mainMenu() -> NSMenu {
@@ -121,7 +135,7 @@ enum LoginAgent {
     static func repair() {
         cleanUpOldRegistrations()
         try? FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        do { try desiredPlist.write(to: plistURL, options: .atomic) } catch { Log.info("launch agent write failed: \(error)") }
+        do { try desiredPlist.write(to: plistURL, options: .atomic) } catch { Log.info("launch agent write failed: code \((error as NSError).code)") }
         // Running as the agent's own copy: the job is loaded already, and unloading it would stop us.
         if launchedByAgent, loaded { Log.info("launch agent file rewritten"); return }
         if loaded { launchctl(["bootout", "\(domain)/\(label)"]) }
@@ -150,7 +164,7 @@ enum LoginAgent {
     static func cleanUpOldRegistrations() {
         let old = SMAppService.agent(plistName: "com.samgray.earshot.agent.plist")
         if old.status != .notRegistered, old.status != .notFound {
-            do { try old.unregister(); Log.info("removed the old SMAppService agent") } catch { Log.info("old agent unregister failed: \(error)") }
+            do { try old.unregister(); Log.info("removed the old SMAppService agent") } catch { Log.info("old agent unregister failed: code \((error as NSError).code)") }
         }
     }
 
@@ -210,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = CommandLine.arguments.firstIndex(of: "--process"), let path = CommandLine.arguments.dropFirst(i + 1).first {
             // Test helper: run the pipeline on one session folder (use with --root on a copy), then quit.
             Task {
-                Log.info("process: \(path)")
+                Log.info("processing a recording")
                 await Pipeline.shared.enqueue(URL(fileURLWithPath: path)).value
                 NSApp.terminate(nil)
             }
@@ -240,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let text = segs.map { String(format: "[%7.2f] %@", $0.start, $0.text) }.joined(separator: "\n")
                     try text.write(toFile: a[i + 2], atomically: true, encoding: .utf8)
                     Log.info(String(format: "transcribe: %d segments in %.1fs", segs.count, Date().timeIntervalSince(t0)))
-                } catch { Log.info("transcribe failed: \(error)") }
+                } catch { Log.info("transcribe failed: code \((error as NSError).code)") }
                 NSApp.terminate(nil)
             }
             return
@@ -256,7 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = CommandLine.arguments.firstIndex(of: "--learn-voice"), let path = CommandLine.arguments.dropFirst(i + 1).first {
             // Test helper: Learn My Voice from an audio file instead of the mic (use with --root), then quit.
             Task {
-                do { _ = try await Voiceprint.learn(from: URL(fileURLWithPath: path)) } catch { Log.info("learn-voice failed: \(error.localizedDescription)") }
+                do { _ = try await Voiceprint.learn(from: URL(fileURLWithPath: path)) } catch { Log.info("learn-voice failed: code \((error as NSError).code)") }
                 NSApp.terminate(nil)
             }
             return
@@ -322,12 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if recorder.terminate() { return .terminateCancel }
         }
         guard let controller, Settings.confirmQuit, !controller.quitFromMenu else { return .terminateNow }
-        let alert = NSAlert()
-        alert.messageText = "Quit Earshot?"
-        alert.informativeText = "Calls won't be recorded until you open Earshot again. To stop for a while, pause instead."
-        alert.addButton(withTitle: "Cancel")            // default: Return after an accidental Cmd+Q changes nothing
-        alert.addButton(withTitle: "Pause for 1 Hour")
-        alert.addButton(withTitle: "Quit")
+        let alert = Self.quitAlert()
         NSApp.activate()
         switch alert.runModal() {
         case .alertSecondButtonReturn:
@@ -340,8 +349,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    static func quitAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "Quit Earshot?"
+        alert.informativeText = "Calls won't be recorded until you open Earshot again. To stop for a while, pause instead."
+        let cancel = alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Pause for 1 Hour")
+        alert.addButton(withTitle: "Quit")
+        // AppKit otherwise assigns Escape to Cancel and leaves Return without a default.
+        cancel.keyEquivalent = "\r"
+        return alert
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
-        if ReminderAgent.isObserver { ReminderAgent.restoreAccessoryPolicy() }
+        // LaunchServices can promote either process when opening the bundle.
+        EarshotMain.applyDockPreference()
     }
 
     /// LaunchServices can send a Dock, Finder or Spotlight reopen to either copy.
@@ -366,15 +388,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Menu bar icon, call detection loop and recording lifecycle.
 final class AppController: NSObject, NSMenuDelegate {
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var timer: Timer?
     private var session: Session? {
         didSet { Settings.d.set(session == nil ? 0 : getpid(), forKey: "recordingPID") }
     }
-    private var candidateSince: Date?
-    private var lastCallerSeen = Date()
-    private var suppressUntilMicFree = false   // after a manual stop/discard, don't restart on the same call
+    private let monitor = CallMonitor()
+    private let prompt = CallPrompt()
+    private var join = JoinGate()
+    private var pending: CallCandidate?
+    private var clockTimer: Timer?
     private var processing = 0
     private var titleRetryAt: Date?
     private var titleTries = 0
@@ -399,14 +423,14 @@ final class AppController: NSObject, NSMenuDelegate {
         Profile.ensureFile()
         // Look up the notes CLIs once off the main thread (a login-shell lookup can take a moment).
         DispatchQueue.global(qos: .utility).async { _ = CLI.find("claude"); _ = CLI.find("codex") }
-        if !APIConfig.baseURL.isEmpty { Task { await ModelCatalog.refreshAPIModels() } }
-        Log.info("notes: \(Settings.notesEnabled ? NotesProvider.current.modelLabel : "off"), participant names: \(Participants.trusted ? "allowed" : "not allowed")")
+        Log.info("notes: \(Settings.notesEnabled ? NotesProvider.current.label : "off"), participant names: \(Participants.trusted ? "allowed" : "not allowed")")
         Log.info("launch agent: \(LoginAgent.statusText)\(LoginAgent.launchedByAgent ? ", running under launchd" : ", running as a plain app")")
 
         // Snapshot unfinished recordings BEFORE detection can start a new one.
         let orphans = Pipeline.orphans()
         Task {
             if !Settings.onboarded {
+                await MainActor.run { RecordingMode.choose() }
                 await Permissions.requestAll()
                 Settings.onboarded = true
             }
@@ -419,6 +443,13 @@ final class AppController: NSObject, NSMenuDelegate {
 
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.tick() }
         timer?.tolerance = 0.5
+        let clock = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, self.session != nil else { return }
+            self.statusItem.button?.toolTip = self.statusLine()
+            self.menu.items.first?.title = self.statusLine()
+        }
+        clockTimer = clock
+        RunLoop.main.add(clock, forMode: .common)
         maintenanceTimer = Timer.scheduledTimer(withTimeInterval: Settings.maintenanceSeconds, repeats: true) { [weak self] _ in
             guard let self else { return }
             Updates.shared.checkIfDue()
@@ -467,7 +498,7 @@ final class AppController: NSObject, NSMenuDelegate {
         Task { @MainActor in
             let queued = await Pipeline.shared.hasWork
             guard UpdateOffer.canInstall(recording: session != nil, processing: processing > 0 || queued,
-                                         calling: !CallDetector.activeCallers().isEmpty) else { return }
+                                         calling: pending != nil || !monitor.poll().isEmpty) else { return }
             let updates = Updates.shared
             if updates.state == "ready" {
                 shutdown()
@@ -481,50 +512,105 @@ final class AppController: NSObject, NSMenuDelegate {
 
     private func tick() {
         checkReopen()   // fallback if macOS dropped the distributed notification
-        // A notification click may arrive in the accessory process or just before a login handoff.
-        // Only the regular app drains these explicit requests and owns the pipeline.
+        // A click may reach the reminder or arrive just before a login handoff.
+        // Only the recorder drains these explicit requests and owns the pipeline.
         if let ids = Settings.d.stringArray(forKey: "pendingDocClicks"), !ids.isEmpty {
             Settings.d.removeObject(forKey: "pendingDocClicks")
             for id in ids { Task { await Pipeline.shared.requestDoc(id: id) } }
         }
+        if let file = Settings.d.string(forKey: "pendingNotesFile") {
+            Settings.d.removeObject(forKey: "pendingNotesFile")
+            NotesWindow.shared.show(Paths.transcripts.appendingPathComponent(file))
+        }
         let updates = Updates.shared
         if updates.working { updates.refresh() }
         if updates.needsIdle { checkUpdateHandoff() }
-        let callers = CallDetector.activeCallers()
+        guard Settings.onboarded || session != nil else { return }
+        MainActor.assumeIsolated {
+            guard NotesArrival.queue.waiting, session == nil else { return }
+            guard Participants.trusted, WhenReady.current != .notify else {
+                NotesArrival.queue = .init()
+                return
+            }
+            let calling = monitor.poll(question: true)
+            NotesArrival.queue.deliver(busy: !calling.isEmpty || monitor.hidePanels || pending != nil,
+                                       checked: monitor.lastSweep, choice: WhenReady.current,
+                                       browse: { NSWorkspace.shared.open($0) },
+                                       local: { NotesWindow.shared.show($0, message: $1) })
+        }
+        if session == nil, autoPaused || Settings.mode == .manual {
+            clearQuestion()
+            return
+        }
+        let callers = monitor.poll(recording: session?.callerName, question: pending != nil || session?.asking == true)
+        if monitor.hidePanels { prompt.hide() }
         let now = Date()
-
+        let action = join.step(now, live: !callers.isEmpty, mode: Settings.mode,
+                               hold: Settings.mode == .ask ? 0 : Settings.startHoldSeconds, grace: Settings.endGraceSeconds,
+                               lastScanFoundCall: monitor.lastScanFoundCall)
         if let s = session {
-            if !callers.isEmpty { lastCallerSeen = now }
-            if s.isAuto, now.timeIntervalSince(lastCallerSeen) > Settings.endGraceSeconds {
-                stopRecording(reason: "call ended")
-            } else if let retry = titleRetryAt, now >= retry {
+            switch s.check(now: now, callers: callers, audio: monitor.audio) {
+            case .save:
+                stopRecording(reason: "quiet after reminder")
+                return
+            case .ask:
+                if monitor.hidePanels { break }
+                prompt.show(at: statusItem.button, question: "Still recording. Stop and save?",
+                            detail: "If the call ends and it stays quiet for 3 minutes, Earshot saves automatically.",
+                            yes: "Stop and Save", no: "Keep Recording") { [weak self, weak s] save in
+                    guard let self, let s, self.session === s else { return }
+                    if save { self.stopTapped() } else { self.keepTapped() }
+                }
+            case .continueRecording: prompt.hide()
+            }
+            if let retry = titleRetryAt, now >= retry {
                 // Browser calls are named after capture starts (first try right away, one more 30 s later).
                 titleTries += 1
                 if let m = BrowserTabs.meeting() {
                     s.updateTitle(app: m.app, title: m.title)
+                    if s.callerName == "Chrome" { s.meetingKey = m.key }
                     titleRetryAt = nil
                 } else {
                     titleRetryAt = titleTries < 2 ? now.addingTimeInterval(30) : nil
                 }
             }
-            sampleParticipants(s, now: now)
+            if !s.asking { sampleParticipants(s, now: now) }
             updateIcon()
             return
         }
 
-        if suppressUntilMicFree {
-            if callers.isEmpty { suppressUntilMicFree = false }
-            return
-        }
-        guard Settings.autoRecord, !autoPaused, let caller = callers.first else {
-            candidateSince = nil
+        if pending != nil, callers.isEmpty, join.inGrace, !autoPaused, Settings.mode == .ask { return }
+        guard !autoPaused, let caller = callers.first, action != .wait else {
+            clearQuestion()
             return
         }
         if let retry = retryStartAt, now < retry { return }
-        if candidateSince == nil { candidateSince = now }
-        if now.timeIntervalSince(candidateSince!) >= Settings.startHoldSeconds {
+        if action == .record {
+            clearQuestion()
             startRecording(caller: caller, auto: true)
+        } else {
+            pending = caller
+            guard !monitor.hidePanels else { return }
+            prompt.show(at: statusItem.button, question: "Record this \(caller.name) call?",
+                        detail: "Tell everyone before recording.", yes: "Record", no: "Not this call") { [weak self] yes in
+                if yes { self?.recordOnce() } else { self?.skipCall() }
+            }
         }
+    }
+
+    private func clearQuestion() {
+        pending = nil
+        prompt.hide()
+    }
+
+    @objc private func skipCall() {
+        join.dismiss()
+        clearQuestion()
+    }
+
+    @objc private func recordOnce() {
+        guard let caller = pending, session == nil, !autoPaused, Settings.mode == .ask else { clearQuestion(); return }
+        startRecording(caller: caller, auto: false)
     }
 
     /// Every 45 s during a call, read the names shown in the call window (off the main thread).
@@ -539,7 +625,7 @@ final class AppController: NSObject, NSMenuDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.rosterBusy = false
-                if self.session === s { s.addRoster(names) }
+                if self.session === s, !s.asking { s.addRoster(names) }
             }
         }
     }
@@ -547,7 +633,8 @@ final class AppController: NSObject, NSMenuDelegate {
     // MARK: Recording
 
     private func startRecording(caller: CallCandidate?, auto: Bool) {
-        candidateSince = nil
+        guard session == nil else { return }
+        clearQuestion()
         var app = caller?.name ?? "Manual"
         let title: String? = nil   // browser calls get their title from the tab once recording runs
         if let c = caller, c.isBrowser {
@@ -558,11 +645,11 @@ final class AppController: NSObject, NSMenuDelegate {
         }
         do {
             session = try Session(app: app, title: title, bundleID: caller?.bundleID, auto: auto)
-            lastCallerSeen = Date()
+            join.dismiss()
             rosterAt = Date().addingTimeInterval(10)
             retryStartAt = nil
         } catch {
-            Log.info("could not start recording, retrying in 20 s: \(error.localizedDescription)")
+            Log.info("could not start recording, retrying in 20 s: code \((error as NSError).code)")
             retryStartAt = Date().addingTimeInterval(20)
         }
         updateIcon()
@@ -570,14 +657,16 @@ final class AppController: NSObject, NSMenuDelegate {
 
     private func stopRecording(reason: String) {
         guard let s = session else { return }
+        prompt.hide()
         session = nil
         titleRetryAt = nil
         let folder = s.stop()
         Log.info("stop: \(reason)")
         processing += 1
         updateIcon()
+        let choice = s.whenReady, query = s.calendarQuery
         Task {
-            await Pipeline.shared.enqueue(folder).value
+            await Pipeline.shared.finish(folder, choice: choice, calendar: query).value
             await MainActor.run {
                 self.processing -= 1
                 self.updateIcon()
@@ -597,7 +686,7 @@ final class AppController: NSObject, NSMenuDelegate {
             button.image = BrandGlyph.image(color: .systemRed)          // recording
         } else if processing > 0 {
             button.image = BrandGlyph.image(alpha: 0.55)                // writing transcript and notes
-        } else if !Settings.autoRecord || autoPaused {
+        } else if Settings.mode == .manual || autoPaused {
             button.image = BrandGlyph.image(alpha: 0.3)                 // paused or off
         } else {
             button.image = BrandGlyph.image()                           // listening
@@ -607,48 +696,78 @@ final class AppController: NSObject, NSMenuDelegate {
 
     private func statusLine() -> String {
         if let s = session {
-            return "Recording \(s.label) · \(Fmt.short(Date().timeIntervalSince(s.started)))"
+            return "Recording · \(Fmt.short(Date().timeIntervalSince(s.started))) · \(s.meta.app)"
         }
+        if let pending { return "Record this \(pending.name) call?" }
         if processing > 0 { return "Transcribing \(processing == 1 ? "1 call" : "\(processing) calls")…" }
-        if !Settings.autoRecord { return "Auto-record is off" }
+        if Settings.mode == .manual { return "Ready to record" }
         if autoPaused, let until = Settings.pausedUntil {
             let f = DateFormatter(); f.timeStyle = .short
             return "Paused until \(f.string(from: until))"
         }
-        return "Listening for calls"
+        return Settings.mode == .ask ? "Ask before recording" : "Listening for calls"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        populate(menu, status: statusLine(), recording: session != nil, micOff: session?.micOff == true,
+                 unavailable: session?.callUnavailable == true, providerMenu: notesMenu())
+    }
+
+    func populate(_ menu: NSMenu, status line: String, recording: Bool, micOff: Bool,
+                  unavailable: Bool, providerMenu: NSMenuItem) {
         menu.removeAllItems()
-        let status = NSMenuItem(title: statusLine(), action: nil, keyEquivalent: "")
+        let status = NSMenuItem(title: line, action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
+        if unavailable {
+            menu.addItem(withTitle: "Call audio is unavailable. Retrying…", action: nil, keyEquivalent: "")
+        }
+        if micOff {
+            let warning = unavailable ? "Your mic is off." : "Your mic is off. Earshot can hear the call, but not you or the room."
+            let item = NSMenuItem(title: warning, action: nil, keyEquivalent: "")
+            let label = NSTextField(wrappingLabelWithString: warning)
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = .secondaryLabelColor
+            label.frame = NSRect(x: 16, y: 3, width: 244, height: 34)
+            let holder = NSView(frame: NSRect(x: 0, y: 0, width: 276, height: 42))
+            holder.addSubview(label)
+            item.view = holder
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
 
-        if session != nil {
+        let limit = max(0, min(10, Settings.d.integer(forKey: "recentCount")))
+        let recent = TranscriptBuilder.recent(max(1, limit))
+        if let newest = recent.first {
+            let open = item("Open latest notes · " + String(newest.title.prefix(34)), #selector(openTranscript(_:)))
+            open.representedObject = newest.file
+            open.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
+            menu.addItem(open)
+        }
+        if recording {
+            if session?.asking == true { menu.addItem(item("Keep Recording", #selector(keepTapped))) }
             menu.addItem(item("Stop and Save", #selector(stopTapped)))
             menu.addItem(item("Stop and Discard", #selector(discardTapped)))
+        } else if let pending {
+            menu.addItem(item("Record this \(pending.name) call", #selector(recordOnce)))
+            menu.addItem(item("Not this call", #selector(skipCall)))
         } else {
             menu.addItem(item("Start Recording Now", #selector(startTapped)))
         }
         menu.addItem(.separator())
 
-        let auto = item("Auto-Record Calls", #selector(toggleAuto))
-        auto.state = Settings.autoRecord ? .on : .off
-        menu.addItem(auto)
         if autoPaused {
-            menu.addItem(item("Resume Auto-Record", #selector(resumeTapped)))
-        } else if Settings.autoRecord {
+            menu.addItem(item("Resume Call Detection", #selector(resumeTapped)))
+        } else if Settings.mode != .manual {
             menu.addItem(item("Pause for 1 Hour", #selector(pauseTapped)))
         }
         menu.addItem(.separator())
 
-        let recent = TranscriptBuilder.recent(max(0, min(10, Settings.d.integer(forKey: "recentCount"))))
-        if !recent.isEmpty {
+        if recent.count > 1 {
             let header = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
-            for r in recent {
+            for r in recent.dropFirst() {
                 let it = item(Self.recentLabel(r.title, r.started), #selector(openTranscript(_:)))
                 it.representedObject = r.file
                 menu.addItem(it)
@@ -658,28 +777,29 @@ final class AppController: NSObject, NSMenuDelegate {
         for r in recent {
             let label = Self.recentLabel(r.title, r.started)
             if let link = r.link, !link.isEmpty {
-                let copy = item("Copy Notes Link: \(label)", #selector(copyNotesLink(_:)))
+                let copy = item("Copy Claude page link: \(label)", #selector(copyNotesLink(_:)))
                 copy.representedObject = link
                 docs.addItem(copy)
             } else if !r.id.isEmpty, let meta = SessionMeta.load(Paths.audio.appendingPathComponent(r.id)), meta.notes == "done",
                       FileManager.default.fileExists(atPath: Paths.audio.appendingPathComponent(r.id).appendingPathComponent("notes.json").path),
-                      meta.notesDoc != "done", meta.notesDoc != "mismatch", meta.notesDoc != "unavailable" {
-                let make = item("Make Claude Doc: \(label)", #selector(makeDoc(_:)))
+                      meta.notesDoc == nil {
+                let make = item("Make Claude page: \(label)", #selector(makeDoc(_:)))
                 make.representedObject = r.id
-                make.toolTip = "Send just these notes to Claude Code to create a private Doc."
+                make.toolTip = "Send just these notes to Claude Code to create a private Claude page."
                 docs.addItem(make)
             }
         }
         if !docs.items.isEmpty {
-            let top = NSMenuItem(title: "Claude Docs", action: nil, keyEquivalent: "")
+            let top = NSMenuItem(title: "Claude page", action: nil, keyEquivalent: "")
             top.submenu = docs
             menu.addItem(top)
         }
+        menu.addItem(item("All Notes", #selector(openNotes)))
         menu.addItem(item("All Transcripts", #selector(openFolder)))
         menu.addItem(item("Action Items", #selector(openActionItems)))
         menu.addItem(.separator())
 
-        menu.addItem(notesMenu())
+        menu.addItem(providerMenu)
         if Participants.enabled && !Participants.trusted {
             menu.addItem(item("Allow Participant Names…", #selector(allowParticipantsTapped)))
         }
@@ -688,6 +808,9 @@ final class AppController: NSObject, NSMenuDelegate {
             menu.addItem(item("Earshot \(offer.version) Available…", #selector(showSettings)))
         }
         menu.addItem(item("Check for Updates…", #selector(checkUpdates)))
+        let dock = item("Show in Dock", #selector(toggleDock))
+        dock.state = Settings.showInDock ? .on : .off
+        menu.addItem(dock)
         let settings = item("Settings…", #selector(showSettings))
         settings.keyEquivalent = ","
         menu.addItem(settings)
@@ -753,23 +876,25 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     @objc private func startTapped() {
-        startRecording(caller: CallDetector.activeCallers().first, auto: false)
+        startRecording(caller: monitor.poll().first, auto: false)
+    }
+
+    @objc private func keepTapped() {
+        session?.keepRecording()
+        prompt.hide()
     }
 
     @objc private func stopTapped() {
-        suppressUntilMicFree = true   // don't restart on the same call, however it was started
+        join.dismiss()
         stopRecording(reason: "stopped from menu")
     }
 
     @objc private func discardTapped() {
-        suppressUntilMicFree = true
+        join.dismiss()
+        prompt.hide()
+        titleRetryAt = nil
         session?.discard()
         session = nil
-        updateIcon()
-    }
-
-    @objc private func toggleAuto() {
-        Settings.autoRecord.toggle()
         updateIcon()
     }
 
@@ -789,7 +914,7 @@ final class AppController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openTranscript(_ sender: NSMenuItem) {
-        if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
+        if let url = sender.representedObject as? URL { NotesWindow.shared.show(url) }
     }
 
     @objc private func makeDoc(_ sender: NSMenuItem) {
@@ -799,6 +924,11 @@ final class AppController: NSObject, NSMenuDelegate {
 
     @objc private func copyNotesLink(_ sender: NSMenuItem) {
         if let link = sender.representedObject as? String { NotesDoc.copy(link) }
+    }
+
+    @objc private func openNotes() {
+        try? FileManager.default.createDirectory(at: Paths.notes, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Paths.notes)
     }
 
     @objc private func openFolder() {
@@ -834,10 +964,11 @@ final class AppController: NSObject, NSMenuDelegate {
         setModel(pair[1], for: p)
         Settings.d.set(p.rawValue, forKey: "notesProvider")
         if !Settings.notesEnabled { Settings.notesEnabled = true }
-        Log.info("notes model: \(p.modelLabel)")
+        Log.info("notes provider: \(p.label)")
     }
 
     private func setModel(_ m: String, for p: NotesProvider) {
+        guard p != .local else { return }
         let key = ["claude": "notesModel", "codex": "codexModel", "api": "apiModel"][p.rawValue]!
         Settings.d.set(m, forKey: key)
     }
@@ -845,13 +976,20 @@ final class AppController: NSObject, NSMenuDelegate {
 
 
 
+    @objc private func toggleDock() {
+        let window = NSApp.mainWindow
+        Settings.showInDock.toggle()
+        EarshotMain.applyDockPreference()
+        if let window, window.isVisible { window.presentInFront() }
+    }
+
     @objc private func checkUpdates() { showSettings(); Updates.shared.check() }
     @objc func showSettings() { SettingsWindow.shared.app = self; SettingsWindow.shared.show() }
     @objc private func notesSettingsTapped() { SettingsWindow.shared.app = self; SettingsWindow.shared.show(.notes) }
 
     // Hooks for the settings window.
     var isRecording: Bool { session != nil }
-    func refreshIcon() { updateIcon() }
+    func refreshIcon() { if pending != nil { clearQuestion() }; updateIcon() }
     func redoLastNotes() { redoNotesTapped() }
     func showPermissions() { permissionsTapped() }
     func setLaunchAtLogin(_ on: Bool) { if on != LoginAgent.enabled { toggleLogin() } }
